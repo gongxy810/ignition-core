@@ -1,0 +1,80 @@
+# ---------------------------------------------------------------
+# Secrets & local configuration  (NEVER commit these)
+# ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# ---------------------------------------------------------------
+# Local market data, databases, logs  (private / very large)
+# ---------------------------------------------------------------
+data/
+backend/data/
+logs/
+backend/logs/
+*.log
+report*.txt
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.parquet
+*.duckdb
+*.ducklake
+.quant_volume_sentinel
+
+# ---------------------------------------------------------------
+# Python / Node build artefacts & caches
+# ---------------------------------------------------------------
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+coverage/
+
+# ---------------------------------------------------------------
+# IDE / agent / OS personal files
+# ---------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+.agents/
+.claude/
+.cursor/
+.agent/
+
+# ---------------------------------------------------------------
+# Temporary test output and scratch files
+# ---------------------------------------------------------------
+tmp/
+temp/
+scratch/
+*.tmp
+*.bak
+m5_report*.md
+
+# ---------------------------------------------------------------
+# Not redistributed: third-party research material and
+# internal hand-off notes (licence unclear / personal)
+# ---------------------------------------------------------------
+docs/
+frontend/src/indicators/README.md
+
+# Liquidity Paradigm port: upstream Pine script has no licence, so the
+# port stays local. indicators.ts loads it optionally via import.meta.glob.
+frontend/src/indicators/liquidityParadigm.ts
+frontend/src/indicators/lpPlugin.ts
