@@ -1,8 +1,8 @@
 // MPL-2.0 · ICT-AIO v21.2 © ICT_ES_NQ_Quant_Research_Lab
 import { defaults, type Settings } from './inputs';
 import { Tracker, Wilder, accumulate, clock, divergence, frame, macroAt, rank, tag, type Frame, type Bar, type Peer, type PeerBars } from './time';
-import { shortFvgEnabled, cisdEnabled, Wave, advanceBox, advanceCisd, balance, bodyHi, bodyLo, fuseZones, fvg, keep, tick, updateZone, zone, type Box, type Cisd, type Zone } from './structures';
-import { DualPool, Quarter, Sync, advanceRR, clean, confluence, makeRR, rrWindow, type Badge, type Link, type RR } from './signals';
+import { shortFvgEnabled, cisdEnabled, Wave, advanceBox, advanceCisd, balance, bodyHi, bodyLo, ceTouched, fuseZones, fvg, keep, tick, updateZone, zone, type Box, type Cisd, type Zone } from './structures';
+import { DualPool, Quarter, Sync, advanceRR, clean, confluence, confSync, makeRR, rrWindow, type Badge, type Link, type RR } from './signals';
 export interface Level { i:number; price:number; high:boolean; text:string; sub:string; rank:number; kind:'day'|'week'|'pivot'|'session'|'open'|'intraday' }
 interface Pivot { high:boolean; i:number; price:number; rank:number; tf:number; peers:Peer; atr:number; swept:boolean }
 export interface SessionBox { start:number; end:number; top:number; bottom:number; name:string; color:string; session:boolean }
@@ -14,7 +14,8 @@ const weekDays=['','Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','
 const same=(a:number,b:number)=>Math.abs(a-b)<=2*tick;
 const invalidBody=(l:Link,b:Bar)=>l.high?bodyHi(b)>Math.max(l.p,l.q)+2*tick:bodyLo(b)<Math.min(l.p,l.q)-2*tick;
 
-/** 流式回放：只读 [0,i]；右侧枢轴确认后才能产生事件，锚点不等于可交易的确认时间。 */
+/** SMT、R/EQH·L、× Sweep 连线、Macro 框、M5 CISD 的显示开关只在 render.ts 生效：这里始终完整计算，信号不随画面开关变化。
+ * 流式回放：只读 [0,i]；右侧枢轴确认后才能产生事件，锚点不等于可交易的确认时间。 */
 export function compute({bars:input,ticker,tf,peers,settings:s=defaults,missing=[]}:Request){
   const bars=input.slice(-s.calcBars), n=bars.length;
   if(!n||!(tf>0))return null;
@@ -23,6 +24,9 @@ export function compute({bars:input,ticker,tf,peers,settings:s=defaults,missing=
   const tracks:Record<number,Tracker>={};
   const periods=[2,3,5,15,60,240,1440,10080];for(const m of periods)tracks[m]=new Tracker(m);
   const waves=[new Wave(tf,tf===1?1:tf<=3?2:tf===5?4:5),...periods.slice(0,6).map((v,j)=>new Wave(v,j+2))];
+  // 仅供共振评分：被显示开关隐藏的 CISD 周期与 FVG。原版的显示开关只管画不画，不影响评分；
+  // 单独成列，避免改动绘图 / 合并 / Auto RR 的既有计算。
+  const quietWaves=waves.map(w=>new Wave(w.tf,w.rank));let quietZones:Zone[]=[];
   const fast=new Wilder(14),slow=new Wilder(120),imp:number[]=[];
   const slots=[new Quarter(),new Quarter()],sync=new Sync();
   let zones:Zone[]=[],pools:Level[]=[],sweeps:Link[]=[],eq:Link[]=[],smts:Link[]=[],ssmt:Link[]=[],cisds:Cisd[]=[],badges:Badge[]=[],dual:Badge[]=[];
@@ -43,9 +47,10 @@ export function compute({bars:input,ticker,tf,peers,settings:s=defaults,missing=
   function pair(b:Frame,kind:Level['kind'],prefix:string,sub:string,r:number){
     for(const high of [true,false])addPool({i:high?b.hi:b.lo,high,price:b[sideKey(high)],kind,text:kind==='session'?(high?'BSL':'SSL'):prefix+(high?'H':'L'),sub,rank:r});
   }
-  function pushZone(z?:Zone){
-    if(!z||z.top<=z.bottom||zones.slice(-18).some(o=>o.name===z.name&&o.kind===z.kind&&same(o.top,z.top)&&same(o.bottom,z.bottom)))return;
-    keep(zones,z,220);
+  function pushZone(z?:Zone,quiet=false){
+    const list=quiet?quietZones:zones;
+    if(!z||z.top<=z.bottom||list.slice(-18).some(o=>o.name===z.name&&o.kind===z.kind&&same(o.top,z.top)&&same(o.bottom,z.bottom)))return;
+    keep(list,z,220);
   }
   function sweep(i:number,origin:number,p:number,high:boolean,r:number,name:string,major:boolean){
     const b=bars[i],k=high?'H':'L'; stamp('raid'+k,i); if(major)stamp('major'+k,i);
@@ -68,12 +73,11 @@ export function compute({bars:input,ticker,tf,peers,settings:s=defaults,missing=
       const diff=Math.abs(pc.price-p.price),r=Math.max(pc.rank,p.rank),width=Math.max(pc.atr,a*1.5);
       const l={a:p.i,b:pc.i,p:p.price,q:pc.price,high,rank:r,name:''};
       const eqTf=pc.rank>=p.rank?pc.tf:p.tf;
-      const eqEnabled=eqTf===5?s.showM5EqHl:r>=200?s.showEqHl:s.showLtfEqHl;
-      if(!linked&&eqEnabled&&Math.abs(p.rank-pc.rank)<=100&&diff<=width*s.reqTolAtr&&clean(bars,l,width*.16)){
+      if(!linked&&Math.abs(p.rank-pc.rank)<=100&&diff<=width*s.reqTolAtr&&clean(bars,l,width*.16)){
         linked=true;const mid=(p.price+pc.price)/2;if(high)eqH=mid;else eqL=mid;
-        keep(eq,{...l,name:`${diff<=width*s.reqTolAtr*.38?'':'R'}EQ${high?'H':'L'} [${tag(eqTf)}]`},140);
+        keep(eq,{...l,tf:eqTf,name:`${diff<=width*s.reqTolAtr*.38?'':'R'}EQ${high?'H':'L'} [${tag(eqTf)}]`},140);
       }
-      if(!(s.showLtfSmt||s.showHtfSmt)||p.rank!==pc.rank||!prom)continue;
+      if(p.rank!==pc.rank||!prom)continue;
       const beyond=(pc.price-p.price)*d>=-2*tick;
       if(len>(beyond?max:r>=200?600:r>=100?140:50)||prior>=0&&prior-p.i<Math.max(18,len*.35)||spokes>=(beyond&&r>=100?2:1)||diff>pc.atr*(beyond?1.65:.65))continue;
       const name=divergence(high,p.price,pc.price,p.peers,pc.peers);
@@ -141,7 +145,7 @@ export function compute({bars:input,ticker,tf,peers,settings:s=defaults,missing=
       const x=last(list,3),y=last(list,2),ar=atrBy[per]??atr(per,a);
       const z=fvg(x,c,ar*s.rGapRatio*(per===5?1.15:per===1440?.85:1),x.hi,i-1,per,q.day);
       if(z&&z.dir<0)z.start=x.lo;
-      if(per>=15||shortFvgEnabled(s,per)||per===tf&&(s.showCurTfFvg||s.showLtfIfvg||s.showLtfDispFvg))pushZone(z);
+      if(per>=15||shortFvgEnabled(s,per)||per===tf&&(s.showCurTfFvg||s.showLtfIfvg||s.showLtfDispFvg))pushZone(z);else if(per===5)pushZone(z,true);
       if(per<5||per===1440)continue;
       for(const high of [true,false]){
         const key=sideKey(high),d=high?1:-1;
@@ -187,12 +191,20 @@ export function compute({bars:input,ticker,tf,peers,settings:s=defaults,missing=
     }
     if(!q.pause)prevClose=b.close;
     const at930=opens['09:30 Open']?.i,offset=s.first930Rule.startsWith('含')?1:2;
-    if(s.showFirst930&&!firstDone&&tf<=5&&i>=2&&at930!=null&&i>=at930+offset&&m<=615){
+    if(!firstDone&&tf<=5&&i>=2&&at930!=null&&i>=at930+offset&&m<=615){
       const first=fvg(bars[i-2],b,Math.max(2*tick,a*.10),Math.max(at930,i-2),i,tf,q.day,true);
-      if(first){firstDone=true;pushZone(first);}
+      if(first){firstDone=true;pushZone(first,!s.showFirst930);}
     }
-    let firstDir=0,inv=0;
+    let firstDir=0,inv=0,quietFirst=0;
+    const touch=(z:Zone)=>{if(ceTouched(z,b,i,q.day))stamp(z.dir>0?'confCeL':'confCeH',i);};
+    quietZones=quietZones.filter(z=>{
+      touch(z);
+      const action=updateZone(z,b,i,q.day,z.kind==='first'?{...s,showFirst930:true}:s,tf,a,a15,prev?.close,!!closed[5],!!closed[15]);
+      if(action==='invert'&&z.kind==='first')quietFirst=-z.dir;
+      return action!=='remove'&&action!=='invert';
+    });
     zones=zones.filter(z=>{
+      touch(z);
       const action=updateZone(z,b,i,q.day,s,tf,a,a15,prev?.close,!!closed[5],!!closed[15]);
       if(action==='remove'){if(z.kind==='first')firstPin=undefined;return false;}
       if(action==='ce')stamp(z.dir>0?'ceL':'ceH',i);
@@ -262,15 +274,17 @@ export function compute({bars:input,ticker,tf,peers,settings:s=defaults,missing=
     let wave=0,best=-1;
     const enabled=[true,tf<2,tf<3,tf<5,tf<15,tf<60,tf>=5&&tf<240];
     for(let j=0;j<waves.length;j++){
-      const w=waves[j],bar=j?closed[w.tf]:frame(b,i); if(!enabled[j]||!bar||!cisdEnabled(s,w.tf,tf))continue;
-      const sig=w.step(bar,[a*1.15,a*1.35,a*1.55,a5*.85,a15*.78,a60*.72,a240*.68][j]*s.cisdMinSwingR);
+      const w=waves[j],bar=j?closed[w.tf]:frame(b,i); if(!enabled[j]||!bar)continue;
+      const swing=[a*1.15,a*1.35,a*1.55,a5*.85,a15*.78,a60*.72,a240*.68][j]*s.cisdMinSwingR;
+      if(w.tf!==5&&!cisdEnabled(s,w.tf,tf)){const x=quietWaves[j].step(bar,swing);if(x&&w.rank>=3)stamp(x.dir>0?'confCsL':'confCsH',i);continue;}
+      const sig=w.step(bar,swing);
       if(!sig)continue;
       const tol=Math.max(tick*8,a*.42),pad=w.rank>=4?Math.round([0,0,0,0,5,15,60,240][w.rank]/tf):5;
       const sameWave=cisds.filter(x=>!x.invalid&&x.dir===sig.dir&&(Math.abs(x.extAt-sig.extAt)<=Math.max(4,Math.round(8/tf))&&Math.abs(x.ex-sig.ex)<=tol||Math.abs(x.price-sig.price)<=tol*1.2&&Math.abs(x.start-sig.start)<=Math.max(3,pad)));
       const highest=[...sameWave,sig].sort((x,y)=>y.rank-x.rank)[0];
       highest.chain=[...new Set([...sameWave,sig].flatMap(x=>x.chain))];
       cisds=cisds.filter(x=>!sameWave.includes(x));keep(cisds,highest,160);
-      if(w.rank>=3)stamp(sig.dir>0?'csL':'csH',i);
+      if(w.rank>=3){stamp(sig.dir>0?'csL':'csH',i);stamp(sig.dir>0?'confCsL':'confCsH',i);}
       if(j<=3&&w.rank>=best){best=w.rank;wave=sig.dir;}
     }
     const seen=new Set<string>();
@@ -289,18 +303,17 @@ export function compute({bars:input,ticker,tf,peers,settings:s=defaults,missing=
       if(m>=570&&m<=limit)for(const dp of dualPools){
         if(dp===ib&&m<585||dp===on&&pre.main&&on.main&&Math.abs(pre.main.high-on.main.high)<=a*.5&&Math.abs(pre.main.low-on.main.low)<=a*.5)continue;
         for(const x of dp.check(b,p,i,a,tf,wave,ticker,firstPeer)){
-          dualDir=x.dir;dualText=x.tip;const prev=last(dual);
-          if(!prev||prev.dir!==x.dir||prev.kind!==x.kind||Math.abs(x.i-prev.i)>12)keep(dual,x,24);
+          dualDir=x.dir;dualText=x.tip;
+          if(!dual.some(prev=>prev.dir===x.dir&&prev.kind===x.kind&&Math.abs(x.i-prev.i)<=12))keep(dual,x,24);     // 同向同类 12 根内去重：扫全表而非只看末尾
         }
       }
     }
     dual=dual.filter(x=>i<=x.i+1||(x.kind===1?(b.close-x.invalid)*x.dir>=0:x.dir===1?b.low>=x.p-2*tick:b.high<=x.p+2*tick));
     for(const d of [-1,1]){
-      const side=d===1?'L':'H',major=hit('major'+side,i,6),smt=hit('smt'+side,i,8),qt=hit('qt'+side,i,8),ce=hit('ce'+side,i,6)||firstDir===d,cs=hit('cs'+side,i,3)||firstDir===d;
-      const syncOk=m%240<15||m>=570&&m<=610;
-      if(i>20&&major&&(smt||qt)&&cs)confluence(badges,s,d,[major,smt,qt,syncOk,ce,cs].filter(Boolean).length,smt,ce,i,bars);
+      const side=d===1?'L':'H',major=hit('major'+side,i,6),smt=hit('smt'+side,i,8),qt=hit('qt'+side,i,8),f9=firstDir===d||quietFirst===d;
+      if(i>20)confluence(badges,s,d,{sweep:major,smt,ssmt:qt,sync:confSync(m,tf),fvg:hit('confCe'+side,i,6)||f9,cisd:hit('confCs'+side,i,3)||f9},i,bars);
     }
-    badges=badges.filter(x=>i<=x.i+1||(x.dir===1?b.low>=x.p-2*tick:b.high<=x.p+2*tick));
+    for(const x of badges)if(i>x.i+1&&(x.dir===1?b.low<x.p-2*tick:b.high>x.p+2*tick))x.dead=true;
     if(rr&&!advanceRR(rr,b,i,q.pause,s.rrMaxHoldBars))rr=undefined;
     const dir=dualDir||wave||firstDir||boxDir||inv,up=dir>0,side=up?'L':'H',lunch=m>705&&m<795;
     const extreme=(count:number,d:number)=>{let x=d>0?Infinity:-Infinity;for(let j=Math.max(0,i-count+1);j<=i;j++)x=d>0?Math.min(x,bars[j].low):Math.max(x,bars[j].high);return x;};
@@ -325,6 +338,7 @@ export function compute({bars:input,ticker,tf,peers,settings:s=defaults,missing=
     if(q2&&sync.dir===dir)events.push({time:b.time,text:'Q2 同开价回踩'});
     if(dir<0?hit('qtH',i,8)&&above>=2:dir>0&&hit('qtL',i,8)&&below>=2)events.push({time:b.time,text:'SSMT + True Opens'});
   }
+  badges=badges.filter(x=>!x.dead);
   const q=last(qs),b=last(bars),levels:Level[]=[];
   if(s.showPdrSess&&dayBar&&tf<=15)for(const high of [true,false]){
     const j=high?dayBar.hi:dayBar.lo,p=dayBar[sideKey(high)];

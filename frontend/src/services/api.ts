@@ -6,6 +6,8 @@ import type { KlinesResponse, TickerInfo } from '../chart/types';
 import type { EmResp, ExposuresResp, FeedHealthResp, FeedResp, FlowResp, LadderResp, LevelsResp, MocResp, ModelExposuresResp, QuoteItem, SignalsResp, StructureResp, SurfaceResp } from '../panel/types';
 import type { AmbushResp } from '../scanner/types';
 import type { PressureResp } from '../heatmap/model';
+import type { MicroResp, PulseResp } from '../flow/microModel';
+import type { HgreeksResp } from '../vol/hgModel';
 
 /**
  * 轻量 REST 客户端：只读本机后端（vite dev 代理 /api → 127.0.0.1:8765；生产同源）。
@@ -50,6 +52,9 @@ export const api = {
   rnd: (ticker: string, q: Record<string, string>) => getJson<RndView>('/api/vol/rnd', { ticker, ...q }),
   volCone: (ticker: string, q: Record<string, string> = {}) => getJson<ConeView>('/api/vol/cone', { ticker, ...q }),
   volMicro: (ticker: string, season: number, q: Record<string, string> = {}) => getJson<MicroView>('/api/vol/micro', { ticker, season: String(season), ...q }),
+  pulse: (ticker: string, day?: string) => getJson<PulseResp>('/api/pulse', day ? { ticker, day } : { ticker }),
+  microstructure: (ticker: string) => getJson<MicroResp>('/api/microstructure', { ticker }),
+  hgreeks: (ticker: string, q: Record<string, string> = {}) => getJson<HgreeksResp>('/api/hgreeks', { ticker, ...q }),
   uoa: (q: Record<string, string> = {}) => getJson<UoaResp>('/api/scanner/uoa', q),
   ambush: () => getJson<AmbushResp>('/api/scanner/ambush'),
 };

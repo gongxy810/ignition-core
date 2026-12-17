@@ -393,13 +393,11 @@ body.is-dragging iframe, body.is-dragging canvas { pointer-events: none; }
 .hm-replay { display: inline-flex; align-items: center; gap: 8px; }
 .hm-replay input { width: 260px; accent-color: var(--cyan); }
 .hm-replay b { min-width: 40px; }
-.hm-legend { display: inline-flex; align-items: center; gap: 6px; color: var(--fg-dim); font-size: 10.5px; }
-.hm-legend i { width: 120px; height: 8px; border-radius: 2px; background: linear-gradient(90deg, #D93025, #000 50%, #1A73E8 80%, #12B5CB); }
 .hm-body { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .hm-body canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
-.hm-strikes { position: absolute; left: 0; top: 0; }
-.hm-map { position: absolute; top: 0; cursor: crosshair; }
-.hm-void { position: absolute; right: 0; top: 0;
+.hm-strikes { position: absolute; left: 0; top: 0; background: #0B0C10; }
+.hm-map { position: absolute; top: 0; cursor: crosshair; background: #0B0C10; }
+.hm-void { position: absolute; top: 0;
   background: repeating-linear-gradient(45deg, #10151F 0 6px, #161C28 6px 12px); }
 .hm-hiro { position: absolute; bottom: 0; border-top: 1px solid var(--border); }
 .hm-cap { position: absolute; left: 6px; top: 4px; padding: 1px 4px; border-radius: 3px; background: rgba(8, 11, 16, 0.7);
@@ -617,3 +615,37 @@ body.is-dragging iframe, body.is-dragging canvas { pointer-events: none; }
 .wk .vl-rnd.is-compact .wk-plot { flex:1; }
 .wk-sum { min-width:0; flex:0 1 auto; }
 .wk-h .wk-t { flex:none; }
+
+/* Market Tide 顶栏开关与折叠设置 */
+.tide-controls{flex:none;align-items:center;position:relative}
+.tide-pop{position:relative}
+.tide-pop>summary{list-style:none;cursor:pointer}
+.tide-pop>summary::-webkit-details-marker{display:none}
+.tide-panel{position:absolute;top:24px;left:0;z-index:30;width:236px;display:grid;gap:6px;padding:10px;background:var(--card,#141821);
+  border:1px solid var(--line,#2a2f3a);border-radius:6px;box-shadow:0 8px 24px rgba(0,0,0,.45);font-size:11px;color:var(--fg-dim,#A1A1AA)}
+.tide-panel label{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.tide-panel label.row{justify-content:flex-start}
+.tide-panel input[type=number],.tide-panel select{width:104px;background:var(--bg,#0B0E14);color:var(--fg,#F4F4F5);border:1px solid var(--line,#2a2f3a);border-radius:4px;height:22px;padding:0 4px}
+
+/* ---- 高阶 Greeks 诊断块 / 主图 Flow Pulse · Liq/Flex 开关 ---- */
+.wk-hg { display:flex; flex-direction:column; gap:4px; font-size:11px; }
+.wk-hg .wk-badges { display:flex; gap:4px; flex-wrap:wrap; }
+.wk-hg-charm { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:center; padding:3px 6px; border:1px solid var(--wk-line); border-radius:4px; }
+.wk-hg-charm.is-diverge { border-color:rgba(245,158,11,.7); background:rgba(245,158,11,.12); }
+.wk-hg-charm em { font-style:normal; color:var(--wk-warn); font-weight:600; }
+.wk-hg-row { display:flex; justify-content:space-between; gap:8px; }
+.micro-controls { display:inline-flex; gap:4px; }
+.pulse-chip { gap:5px; display:inline-flex; align-items:center; }
+.pulse-chip.is-up b { color:var(--up); } .pulse-chip.is-down b { color:var(--down); }
+.pulse-panel { position:fixed; z-index:60; width:316px; max-height:min(440px,70vh); display:flex; flex-direction:column; gap:7px; padding:10px; background:var(--card,#141821);
+  border:1px solid var(--line,#2a2f3a); border-radius:6px; box-shadow:0 8px 24px rgba(0,0,0,.45); font-size:11px; color:var(--fg-dim,#A1A1AA); white-space:normal; }
+.pulse-panel .pp-now { white-space:pre-line; line-height:1.55; }
+.pulse-panel .pp-opts { display:flex; flex-wrap:wrap; gap:4px 12px; align-items:center; }
+.pulse-panel .pp-opts label { display:inline-flex; align-items:center; gap:4px; }
+.pulse-panel select { background:var(--bg,#0B0E14); color:var(--fg,#F4F4F5); border:1px solid var(--line,#2a2f3a); border-radius:4px; height:22px; }
+.pulse-list { overflow:auto; min-height:0; display:flex; flex-direction:column; }
+.pulse-list button { display:grid; grid-template-columns:38px 62px 1fr; gap:6px; align-items:center; padding:3px 4px; border:0; background:none; color:inherit; text-align:left; font-size:11px; cursor:pointer; border-radius:3px; }
+.pulse-list button:hover, .pulse-list button:focus-visible { background:rgba(255,255,255,.07); }
+.pulse-list .is-up { color:var(--up); } .pulse-list .is-down { color:var(--down); } .pulse-list .is-neutral { color:var(--amber,#F59E0B); }
+.wk-hg-strip { flex:0 0 auto; padding:2px 6px; border-top:1px solid var(--wk-line); }
+.wk-hg-strip .wk-hg { flex-direction:row; flex-wrap:wrap; align-items:center; gap:4px 14px; }

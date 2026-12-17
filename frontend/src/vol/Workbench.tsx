@@ -9,9 +9,10 @@ import { usePoll } from '../panel/workbench';
 import type { ApiBar } from '../chart/types';
 import { MicroPane, PANES, PL, useSize } from './charts';
 import { RndPanel } from './RndPanel';
+import { HgreeksPanel } from './HgreeksPanel';
 import { Surface3D, type CamPreset } from './Surface3D';
 import { column, num, pct, smileCurve, type MicroView, type RndView, type Slice, type SurfaceView, type Tenor } from './model';
-import { badgeBasis, cancelBands, cleanMicro, diagnose, fluxImpulses, rndBadges, rndGrid, rndWindow, triCards, type Preset } from './wk';
+import { resolveBasis, cancelBands, cleanMicro, diagnose, fluxImpulses, rndBadges, rndGrid, rndWindow, triCards, type Preset } from './wk';
 
 /**
  * 0DTE SKEW WORKSTATION：三种布局预设共用的面板。数据全部取自已有接口（volsurf / volmicro / flow / signals / levels / em / rnd），
@@ -321,10 +322,10 @@ export const RndCard: React.FC<Shared> = ({ ticker, cur, replay }) => {
   const items = levelItems(panel.levels, panel.em);
   const pick = (k: string) => items.find((i) => i.key === k)?.value ?? null;
   const pw = pick('PW'); const cw = pick('CW');
-  const basis = badgeBasis(pw, cw, pick('IM-'), pick('IM+'), v?.spot ?? null);
+  const basis = resolveBasis(v?.wall_prob, pw, cw, pick('IM-'), pick('IM+'), v?.spot ?? null);
   const b = rndBadges(v, basis.lo, basis.hi);
   const p = (x: number | null) => (x == null ? '—' : `${(x * 100).toFixed(0)}%`);
-  const why = basis.kind === 'wall' ? `Put Wall ${fmtPrice(basis.lo, 0)} / Call Wall ${fmtPrice(basis.hi, 0)}` : basis.kind === 'em' ? `墙位缺失或重合（PW ${pw ?? '—'} / CW ${cw ?? '—'}），改用 4.2 ±1SD 轨道 ${fmtPrice(basis.lo, 0)}–${fmtPrice(basis.hi, 0)}` : '没有可用的墙位或 EM 轨道';
+  const why = basis.title;
   const badges = (
     <span className="wk-badges" data-testid="rnd-badges" title={why}>
       <span className="wk-pill is-down">{basis.names[0]} {p(b.below)}</span>
@@ -334,7 +335,7 @@ export const RndCard: React.FC<Shared> = ({ ticker, cur, replay }) => {
   return (
     <WkCard id="wk-rnd" ticker={ticker} title="微笑曲线与押注分布 0d RND" sum={v ? <>ATM {pct(cur?.skew.atm_iv)} · σ {num(v.moments.sigma, 1)}</> : null}>
       <RndPanel ticker={ticker} expiry={cur?.expiry} replay={replay} onView={setV} compact grid={grid}
-        render={(rv) => <RndOverlay v={rv} slice={cur} walls={{ pw, cw }} badges={badges} />} />
+        render={(rv) => <RndOverlay v={rv} slice={cur} walls={v?.wall_prob ? (basis.kind === 'wall' ? { pw: basis.lo, cw: basis.hi } : { pw: null, cw: null }) : { pw, cw }} badges={badges} />} />
       {!v && <div className="wk-badges is-float">{badges}</div>}
     </WkCard>
   );
@@ -358,7 +359,7 @@ export const TriBar: React.FC<Shared> = ({ ticker, micro, tenor }) => {
   );
 };
 
-export const DiagColumn: React.FC<Shared> = ({ ticker }) => {
+export const DiagColumn: React.FC<Shared> = ({ ticker, replay }) => {
   const panel = usePanel(ticker);
   const [open, setOpen] = useState(false);
   const nowSec = Math.floor(Date.now() / 1000);
@@ -383,6 +384,7 @@ export const DiagColumn: React.FC<Shared> = ({ ticker }) => {
         {open && <div className="wk-th dim">当前阈值由后端 .env 控制：SIG51_CANCEL_Z_MIN / SIG53_CHEX_PCT / TOD_MIN_SAMPLES；前端只读展示，不能在此修改。</div>}
       </section>
       <EmCard em={panel.em} />
+      <HgreeksPanel ticker={ticker} live={!replay?.day} />
       <section className="wk-ev" data-testid="wk-events">
         <div className="wk-ev-h">EVENTS · {tl.length}</div>
         {!tl.length ? <div className="pnl-empty">今日暂无触发</div> : tl.map((e, i) => {
@@ -443,6 +445,7 @@ export const Workbench: React.FC<Shared & { preset: Exclude<Preset, 'classic'>; 
         {p.preset === 'five' && <><LiqCard {...p} /><RndCard {...p} /></>}
         {p.preset !== 'five' && <DiagColumn {...p} />}
       </div>
+      {p.preset === 'five' && <div className="wk-hg-strip" data-testid="wk-hg-strip"><HgreeksPanel ticker={p.ticker} live={!p.replay?.day} /></div>}
       <PlayBar live={p.live} day={p.day} cursor={p.cursor} setCursor={p.setCursor} />
     </div>
   );

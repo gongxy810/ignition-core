@@ -95,32 +95,38 @@ export function toVelaBars(bars: CandleBar[]): OHLCV[] {
 }
 
 /**
- * 15 分钟及以上的周期：把 1 分钟看板 K 线按美东挂钟聚合（纯聚合，无公式）。
- * 日内周期以 09:30 为锚（15/30/60/240 分钟桶从开盘起算），日线按美东日期，周线按周一开始。
+ * 2 分钟及以上的周期：把 1 分钟看板 K 线按美东挂钟聚合（纯聚合，无公式）。time 为美东挂钟秒。
+ * - 日内周期按时段分段、段内以段首为锚，桶不跨 09:30 / 16:00 边界：盘前 04:00–09:30、常规 09:30–16:00、盘后 16:00 起。
+ *   例：1h = 09:30–10:30 … 15:30–16:00（最后一根 30 分钟）；4h = 09:30–13:30、13:30–16:00；盘前 4h = 04:00–08:00、08:00–09:30。
+ * - 日线 / 周线只用常规时段（09:30–16:00）的 1 分钟 K 线，按美东交易日 / 周一起算的周归并；盘前、盘后 K 线不进入日线 OHLC。
  * 只取 OHLC 和成交量；流向字段不聚合（这些周期上不画流向）。
  */
+export const SESSION_PRE = 4 * 3600, SESSION_OPEN = 9 * 3600 + 30 * 60, SESSION_CLOSE = 16 * 3600;
 export function aggregateCoarse(bars1m: CandleBar[], velaTf: string): CandleBar[] {
   const tf = normVelaTf(velaTf);
   const DAY = 86400;
-  const bucketOf = (start: number): [number, number] => {
-    if (tf === '1D') { const d = Math.floor(start / DAY) * DAY; return [d, d + DAY]; }
-    if (tf === '1W') {
+  const daily = tf === '1D' || tf === '1W';
+  const bucketOf = (start: number): [number, number] | null => {
+    const dayStart = Math.floor(start / DAY) * DAY, sod = start - dayStart;
+    if (daily) {
+      if (sod < SESSION_OPEN || sod >= SESSION_CLOSE) return null;       // 日线 / 周线只取常规时段
+      if (tf === '1D') return [dayStart, dayStart + DAY];
       const day = Math.floor(start / DAY);
-      const monday = (day - ((day + 3) % 7)) * DAY; // 1970-01-01 是周四
+      const monday = (day - ((day + 3) % 7)) * DAY;                       // 1970-01-01 是周四
       return [monday, monday + 7 * DAY];
     }
     const n = Number(tf) * 60;
-    const dayStart = Math.floor(start / DAY) * DAY;
-    const anchor = dayStart + 9 * 3600 + 30 * 60;
-    const s = anchor + Math.floor((start - anchor) / n) * n;
-    return [s, s + n];
+    const [a, z] = sod < SESSION_OPEN ? [SESSION_PRE, SESSION_OPEN] : sod < SESSION_CLOSE ? [SESSION_OPEN, SESSION_CLOSE] : [SESSION_CLOSE, DAY];
+    const s = a + Math.floor((sod - a) / n) * n;
+    return [dayStart + s, dayStart + Math.min(s + n, z)];
   };
   const out: CandleBar[] = [];
   let cur: ChartBar | null = null;
   for (const raw of bars1m as ChartBar[]) {
     if (raw.ohlc_valid === false) continue;
-    const start = raw._startChartTs ?? raw.time;
-    const [bs, be] = bucketOf(start);
+    const bk = bucketOf(raw._startChartTs ?? raw.time);
+    if (!bk) continue;
+    const [bs, be] = bk;
     if (!cur || cur._startChartTs !== bs) {
       cur = { ...raw, time: bs, open: raw.open, high: raw.high, low: raw.low, close: raw.close, volume: raw.volume, ohlc_valid: true, _startChartTs: bs, _endChartTs: be } as ChartBar;
       out.push(cur);

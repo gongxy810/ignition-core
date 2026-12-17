@@ -5,6 +5,7 @@ import { withTimeout } from '../panel/workbench';
 import { niceTicks } from '../flow/model';
 import { useSize } from './charts';
 import { COL, num, pct, type RndView } from './model';
+import { wallProbItems } from './wk';
 
 interface Props { ticker: string; expiry?: string; replay: Record<string, string>; onView?: (v: RndView | null) => void; compact?: boolean; grid?: { low: string; high: string }; render?: (v: RndView) => React.ReactNode }
 
@@ -65,6 +66,7 @@ export const Distribution: React.FC<{ v: RndView }> = ({ v }) => {
     ['跌幅 ≥ 10%', probability(t.p_left_10)],
     t.left === -0.10 ? ['均值 − 远期', num(m.mean - v.F, 3, true)] : [`左尾 ${pct(t.left, 0)}`, probability(t.p_left)],
     [`右尾 ${pct(t.right, 0, true)}`, probability(t.p_right)]];
+  const wallCards = wallProbItems(v.wall_prob).map((w) => [w.label, w.value == null ? '—' : probability(w.value), w.title] as const);
   const lo = full ? K[0] : Math.max(K[0], Math.min(t.left_k, v.F, m.mean - 4*m.sigma) - .01*v.spot);
   const hi = full ? K[K.length-1] : Math.min(K[K.length-1], Math.max(t.right_k, v.F, m.mean + 4*m.sigma) + .01*v.spot);
   const L = 68; const width = W - L - 28; const h = (H - 76) / 2;
@@ -89,7 +91,8 @@ export const Distribution: React.FC<{ v: RndView }> = ({ v }) => {
     </g>;
   }
   return <>
-    <div className="rnd-cards">{cards.map(([k,val]) => <div key={k}><span>{k}</span><strong className="mono">{val}</strong></div>)}</div>
+    <div className="rnd-cards">{cards.map(([k,val]) => <div key={k}><span>{k}</span><strong className="mono">{val}</strong></div>)}
+      {wallCards.map(([k,val,title]) => <div key={k} data-testid="rnd-wall-card" title={title}><span>{k}</span><strong className="mono">{val}</strong></div>)}</div>
     <div className="rnd-key">{markers.map(([k,label,color]) => <span key={label}><i style={{borderColor:color}}/>{label} {num(k)}</span>)}<span>┄ 同方差对数正态</span><span className="spacer"/>
       <button className="chip sm" onClick={() => setFull(!full)}>{full ? '聚焦主体' : '完整网格'}</button></div>
     <div ref={ref} className="rnd-plots"><svg width={W} height={H} onPointerLeave={() => setHover(null)} onPointerMove={e => setHover(e.clientX-e.currentTarget.getBoundingClientRect().left)}>

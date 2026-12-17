@@ -6,10 +6,10 @@ import type { VelaWorkspace } from '@luxalgo/vela/workspace';
  */
 export interface TfButton { label: string; tf?: string; preset?: '1D' }
 
-/** 17.jpg 第一行：1m 2m 3m 5m FULL 1H 2H 4H（FULL = 当日全时段视图）。 */
+/** 主图周期：1m 2m 3m 5m 15m 30m 1h 4h day（tf = Vela 周期；全部由本机 1 分钟 K 线按美东时间聚合）。 */
 export const TF_BUTTONS: TfButton[] = [
   { label: '1m', tf: '1' }, { label: '2m', tf: '2' }, { label: '3m', tf: '3' }, { label: '5m', tf: '5' },
-  { label: 'FULL', preset: '1D' }, { label: '1H', tf: '60' }, { label: '2H', tf: '120' }, { label: '4H', tf: '240' },
+  { label: '15m', tf: '15' }, { label: '30m', tf: '30' }, { label: '1h', tf: '60' }, { label: '4h', tf: '240' }, { label: 'day', tf: '1D' },
 ];
 
 export type PriceStyleName = 'candles' | 'line';
@@ -34,6 +34,13 @@ export function resetView(ws: VelaWorkspace): void {
   if (!vr) return;
   const tf = ws.chart.market.timeframe ?? '1';
   ws.chart.setVisibleRange({ from: vr.to - 120 * tfMinutes(tf) * 60_000, to: vr.to });
+}
+
+/** 把某一时刻移到主图中央，保持当前缩放。 */
+export function focusTime(ws: VelaWorkspace, ms: number): void {
+  const vr = ws.chart.getVisibleRange();
+  const half = vr ? Math.max((vr.to - vr.from) / 2, 10 * 60_000) : 60 * 60_000;
+  ws.chart.setVisibleRange({ from: ms - half, to: ms + half });
 }
 
 export function hasIndicator(ws: VelaWorkspace, type: string): boolean {

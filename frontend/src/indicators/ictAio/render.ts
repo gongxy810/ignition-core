@@ -3,8 +3,13 @@ import type { RendererLayerArgs } from '@luxalgo/vela/plugin';
 import type { Scene } from './engine';
 import { advanceQt, clock, tag, type Clock } from './time';
 import type { Link } from './signals';
+import { cisdEnabled } from './structures';
+import type { Settings } from './inputs';
 import { timeToLogical } from '../indicators';
-export interface Payload { scene:Scene; times:number[] }
+import { foreignLabels } from '../labelRegistry';
+import { placeOutside, type Rect } from './avoid';
+import { HALO_STYLES, drawHalo, drawHaloAnchor, haloFont, haloSize, type HaloKind } from './halo';
+export interface Payload { scene:Scene; times:number[]; key?:string }
 const size=(font:string)=>font==='极简微字'?9:font==='小'?11:font==='大'?16:13;
 const dash=(st:string)=>st==='····'?[1.5,3]:st==='- - -'?[5,4]:[];
 const price=(x:number)=>x.toFixed(2);
@@ -37,10 +42,22 @@ export function ribbon(scene:Scene){
   }
   return result;
 }
+/** 纯画面过滤：引擎照常算全，关掉的项只是不画。 */
+const highLink=(l:Link,tf:number)=>l.rank>=200||tf<=1&&l.rank>=100;
+export function visible(r:Scene,s:Settings=r.settings){
+  return {
+    sessions:r.sessions.filter(m=>m.session||s.showMacroBoxes),
+    cisds:r.cisds.filter(c=>cisdEnabled(s,c.tf,r.tf)),
+    eq:r.eq.filter(l=>l.tf===5?s.showM5EqHl:l.rank>=200?s.showEqHl:s.showLtfEqHl),
+    smts:r.smts.filter(l=>highLink(l,r.tf)?s.showHtfSmt:s.showLtfSmt),
+    sweeps:s.showSweepLines?r.sweeps:[],
+  };
+}
 const ribbons=new WeakMap<Scene,ReturnType<typeof ribbon>>();
 export function draw(g:CanvasRenderingContext2D,a:RendererLayerArgs,data?:Payload){
   if(!data||!a.bars.length)return;
   const {scene:r,times}=data,{bars,tf,settings:s}=r,n=bars.length-1,b=bars[n],q=r.qs[n];
+  const shown=visible(r);
   const W=a.coords.width,T=a.bounds.top,H=a.bounds.height,B=T+H;
   if(W<50||H<60)return;
   const pitch=a.coords.logicalToX(1)-a.coords.logicalToX(0);
@@ -50,6 +67,7 @@ export function draw(g:CanvasRenderingContext2D,a:RendererLayerArgs,data?:Payloa
   const bold=(v:string)=>s.boldModeIn==='全局加粗'||v==='加粗';
   const font=(sz:string,wt:string)=>`${bold(wt)?700:400} ${size(sz)}px "Microsoft YaHei", sans-serif`;
   let lines=0,labels=0,boxes=0,tip='';
+  const painted:Rect[]=[],rangeRects:[number,number,number,number][]=[];   // 已画文字包围盒 / 可见横盘箱体，供共振标签避让
   const hover=(x:number,y:number,w:number,h:number)=>a.cursor&&a.cursor.x>=x&&a.cursor.x<=x+w&&a.cursor.y>=y&&a.cursor.y<=y+h;
   const line=(x:number,y:number,u:number,v:number,c:string,st='───',width=1)=>{
     if(lines>=496||u<0||x>W||!Number.isFinite(x+y+u+v))return false;
@@ -65,9 +83,11 @@ export function draw(g:CanvasRenderingContext2D,a:RendererLayerArgs,data?:Payloa
     g.font=font(sz,wt);g.textBaseline='middle';g.textAlign=align;
     const w=g.measureText(txt).width,h=size(sz)+3;
     if(back){g.fillStyle='rgba(8,11,16,.83)';g.fillRect(x-(align==='center'?w/2:align==='right'?w:0)-2,y-h/2,w+4,h);}
+    painted.push({x:x-(align==='center'?w/2:align==='right'?w:0)-2,y:y-h/2,w:w+4,h});
     g.fillStyle=c;g.fillText(txt,x,y);labels++;
   }
   const claims:{x:number;y:number;w:number;h:number}[]=[];
+  const pins:{i:number;p:number;dir:1|-1;text:string;tip:string}[]=[];   // 突破 / 诱导：收集后在 drawConfluence 里以紧凑 Halo 绘制
   function label(x:number,y:number,txt:string,c:string,sz:string,wt:string,dir=0,tooltip=''){
     if(x<0||y<T-12||y>B+12||!txt)return;
     g.font=font(sz,wt); const w=g.measureText(txt).width,h=size(sz)+4;
@@ -85,7 +105,7 @@ export function draw(g:CanvasRenderingContext2D,a:RendererLayerArgs,data?:Payloa
     else {const up=!pos.includes('下')&&!pos.includes('底');label(pos.includes('左')?x:pos.includes('右')?u:(Math.max(0,x)+Math.min(W,u))/2,up?y:v,txt,c,sz,wt,up?-1:1);}
   }
   g.save();g.beginPath();g.rect(0,T,W,H);g.clip();
-  for(const m of r.sessions){
+  for(const m of shown.sessions){
     if(m.end<floor)continue;
     const x=X(m.start),u=X(m.end)+pitch*.5,y=Y(m.top),v=Y(m.bottom);
     if(rect(x,y,u,v,m.color,m.session?.055:.02,m.session?'····':s.macroBorderSt,1)&&!m.session&&s.showMacroLabels)annotate(s.macroTxtPosIn,x,u,y,v,m.name,s.colMacroTxtIn,s.macroFontIn,s.macroBoldMode);
@@ -108,13 +128,13 @@ export function draw(g:CanvasRenderingContext2D,a:RendererLayerArgs,data?:Payloa
     const x=X(box.start),u=box.dir?X(box.end):endX-pitch,y=Y(box.top),v=Y(box.bottom),ht=box.htf;
     const c=box.dir?(box.dir>0?s.colBrkBullIn:s.colBrkBearIn):ht?s.colHtfRngIn:s.colRngBoxIn;
     if(!rect(x,y,u,v,c,box.dir?.06:.1,box.dir?s.rngBorderSt:'───',ht?s.htfRngW:s.rngBorderW))continue;
-    line(x,Y(box.poc),u,Y(box.poc),c,'····');annotate(s.rngTxtPosIn,x,u,y,v,'箱体',ht?s.colHtfRngIn:s.colRngTxtIn,ht?s.htfRngFontIn:s.rngTxtSzIn,ht?s.htfRngBoldIn:s.rngBoldMode);
+    rangeRects.push([x,y,u,v]);
+    line(x,Y(box.poc),u,Y(box.poc),c,'····');annotate(s.rngTxtPosIn,x,u,y,v,`箱体 [${tf>=60?tf/60+'h':tf+'m'}${ht?' HTF':''} · ${Math.max(1,box.end-box.start+1)}根 · ${price(box.top-box.bottom)}]`,ht?s.colHtfRngIn:s.colRngTxtIn,ht?s.htfRngFontIn:s.rngTxtSzIn,ht?s.htfRngBoldIn:s.rngBoldMode);
     if(s.showBrkPin&&box.dir){
-      const bar=bars[box.breakAt],up=box.dir>0,flat=bar.high-Math.max(bar.open,bar.close)<=r.atr*.16;
-      const top=up&&!flat&&!(bars[box.breakAt+1]?.high>bar.high-r.atr*.22);
-      label(X(box.breakAt),Y(s.brkPosIn==='箱体外右侧'?(up?box.top:box.bottom):top?bar.high:bar.low),up?'突破▲':'突破▼',c,s.brkFontIn,'加粗',s.brkPosIn==='箱体外右侧'?0:top?-1:1);
+      const bar=bars[box.breakAt],up=box.dir>0;
+      pins.push({i:box.breakAt,p:up?bar.low:bar.high,dir:up?1:-1,text:up?'突破▲':'突破▼',tip:`${up?'向上':'向下'}突破箱体 @ ${price(up?box.top:box.bottom)}`});
     }
-    if(s.showJudasPin)for(const [raid,hi] of [[box.trapHi,true],[box.trapLo,false]] as const)if(raid)label(X(raid[0]),Y(raid[1]),hi?'诱导▼':'诱导▲',hi?s.colJudasBearIn:s.colJudasBullIn,s.judasFontIn,s.judasBoldMode,hi?-1:1);
+    if(s.showJudasPin)for(const [raid,hi] of [[box.trapHi,true],[box.trapLo,false]] as const)if(raid)pins.push({i:raid[0],p:raid[1],dir:hi?-1:1,text:hi?'诱导▼':'诱导▲',tip:`${hi?'上方':'下方'}诱导扫损 @ ${price(raid[1])}`});
   }
   for(const z of r.zones.slice(0,58)){
     if(z.created<floor)continue;
@@ -127,8 +147,58 @@ export function draw(g:CanvasRenderingContext2D,a:RendererLayerArgs,data?:Payloa
     if(z.filled<0&&s.zoneCeStyle!=='隐藏'&&(gap||first||z.tf>=5||inv))line(x,(y+v)/2,u,(y+v)/2,c,s.zoneCeStyle);
     annotate(s.zoneTxtPosIn,x,u,y,v,txt,s.zoneColMode==='统一自定义色'&&!gap?s.colZoneTxtIn:c,gap?s.gapFontIn:ltf?s.ltfZoneFontIn:s.zoneFontIn,gap?s.gapBoldMode:ltf?s.ltfZoneBoldIn:s.zoneBoldMode);
   }
+  /** 强信号（★共振 / 双扫）Halo 光晕胶囊，最后绘制；多头在触发 K 线低点下方、空头在高点上方；避开全部已画文字、K 线、箱体、Macro 框文字、色带、面板与其他图层标签。 */
+  function drawConfluence(){
+    const side=s.dualSwPosIn==='右走廊对齐';
+    const list=[...conf.filter(x=>!x.kind),...r.dual.slice(s.cleanMode?-6:-14)].filter(x=>x.i>=floor&&X(x.i)>=0&&X(x.i)<=W);
+    if(!list.length&&!pins.length)return;
+    const blocked:Rect[]=[...painted];
+    if(hudRect)blocked.push(hudRect);
+    const foot=s.showQtBottomBar&&tf<=15?bottom-height:B;
+    for(let i=n;i>=0;i--){
+      const x=X(i);if(x<-pitch)break;if(x>W+pitch)continue;
+      blocked.push({x:x-pitch*.4,y:Y(bars[i].high),w:pitch*.8,h:Math.max(1,Y(bars[i].low)-Y(bars[i].high))});
+    }
+    for(const [x,y,u,v] of rangeRects)blocked.push({x,y,w:u-x,h:v-y});
+    for(const l of foreignLabels(data!.key)){
+      g.font=`${l.px}px ${l.font}`;const w=g.measureText(l.text).width,x=a.coords.logicalToX(timeToLogical(timesView,l.time,tf*60000)),y=Y(l.price);
+      blocked.push({x:l.ax==='left'?x+3:l.ax==='right'?x-3-w:x-w/2,y:l.ay==='top'?y+3:l.ay==='bottom'?y-3-l.px:y-l.px/2,w,h:l.px});
+    }
+    type Op={at:Rect;txt:string;kind:HaloKind;px:number;tipY:number;d:1|-1;tip:string;compact:boolean};
+    const plan=(txts:string[],kind:HaloKind,ax:number,px:number,tipY:number,d:1|-1,tip:string,compact:boolean):Op|null=>{
+      // 完整文字外侧放不下 → 退回短文字；还放不下 → 不画，绝不压住其他元素。胶囊宽高含 padding，用同一组数避让
+      for(const txt of new Set(txts)){
+        g.font=haloFont(compact);const {w,h}=haloSize(g.measureText(txt).width,compact);
+        const left=Math.min(W-w-4,Math.max(4,ax-w/2)),at=placeOutside(left,tipY,w,h,d,blocked,T+1,foot-1);
+        if(at){blocked.push(at);return {at,txt,kind,px,tipY,d,tip,compact};}
+      }
+      return null;
+    };
+    const paint=(o:Op)=>{
+      const {at,txt,kind,px,tipY,d,compact}=o,near=d>0?at.y:at.y+at.h;
+      if(Math.abs(near-tipY)>6){
+        g.save();g.globalAlpha=.55;line(px,tipY+d*(compact?2:2),Math.min(at.x+at.w,Math.max(at.x,px)),near,HALO_STYLES[kind].border,'····',.9);g.restore();
+      }
+      drawHaloAnchor(g,px,tipY,kind,compact);
+      drawHalo(g,at.x,at.y,at.w,at.h,txt,kind,compact);
+      if(hover(at.x,at.y,at.w,at.h))tip=o.tip;
+    };
+    // 占位优先级：★共振 / 双扫 先占，突破 / 诱导 后占；绘制顺序相反（突破 / 诱导 在下，★共振 / 双扫 在最上）
+    const strong:Op[]=[],weak:Op[]=[];
+    for(const x of list){
+      const kind:HaloKind=x.kind?'dual':x.dir>0?'bull':'bear',d=x.dir>0?1 as const:-1 as const,ax=side&&x.kind?endX:X(x.i),px=X(x.i),tipY=Y(x.p);
+      if(!Number.isFinite(px+tipY)||tipY<T||tipY>foot)continue;
+      const o=plan(x.kind?[x.text,x.tip]:[x.text,s.confSymIn.split(' ')[0]],kind,ax,px,tipY,d,x.tip,false);if(o)strong.push(o);
+    }
+    for(const x of pins){
+      const px=X(x.i),tipY=Y(x.p);
+      if(!Number.isFinite(px+tipY)||px<0||px>W||tipY<T||tipY>foot)continue;
+      const o=plan([x.text],x.dir>0?'bull':'bear',px,px,tipY,x.dir,x.tip,true);if(o)weak.push(o);
+    }
+    weak.forEach(paint);strong.forEach(paint);
+  }
   const lanes:{x:number;y:number;d:number}[]=[];
-  for(const c of [...r.cisds].reverse()){
+  for(const c of [...shown.cisds].reverse()){
     const h=c.tf>=15;if(c.at<floor||c.invalid&&!s.showInvalidCs)continue;
     const x=X(c.start),y=Y(c.price),color=h?(c.dir>0?s.colCisdBullIn:s.colCisdBearIn):(c.dir>0?s.colLtfCisdBull:s.colLtfCisdBear);
     let u=X(c.done?c.end:n+(h?s.htfCisdRightOff:s.ltfCisdRightOff));
@@ -152,9 +222,8 @@ export function draw(g:CanvasRenderingContext2D,a:RendererLayerArgs,data?:Payloa
     if(s.liqTxtPosIn!=='隐藏文字')label(u,y,txt,c,h?s.liqFontIn:s.ltfLiqFontIn,h?s.liqBoldMode:s.ltfLiqBoldIn,s.liqTxtPosIn==='线上方靠右'?-1:0);
   }
   function link(l:Link,kind:'eq'|'smt'|'ssmt'|'sweep'){
-    const eq=kind==='eq',sw=kind==='sweep',qt=kind==='ssmt', h=l.rank>=200||!eq&&tf<=1&&l.rank>=100;
+    const eq=kind==='eq',sw=kind==='sweep',qt=kind==='ssmt', h=eq?l.rank>=200:highLink(l,tf);
     if(l.b<floor||X(l.b)<0||X(l.a)>W)return;
-    if(kind==='smt'&&!(h?s.showHtfSmt:s.showLtfSmt))return;
     const c=sw?(l.high?s.colSweepHiIn:s.colSweepLoIn):eq?(h?s.colEqIn:s.colLtfEqIn):qt?(l.high?s.colSsmtBearIn:s.colSsmtBullIn):h?(l.high?s.colSmtBearIn:s.colSmtBullIn):(l.high?s.colLtfSmtBear:s.colLtfSmtBull);
     const st=sw?s.sweepStyleIn:eq?s.eqStyleIn:qt?s.ssmtStyleIn:h?s.smtStyleIn:s.ltfSmtStyleIn;
     const width=sw?s.sweepWidthIn:eq?s.eqWidthIn:qt?s.ssmtWidthIn:h?s.smtWidthIn:s.ltfSmtWidthIn;
@@ -167,12 +236,13 @@ export function draw(g:CanvasRenderingContext2D,a:RendererLayerArgs,data?:Payloa
     const wt=sw?'标准':eq?(h?s.eqBoldMode:s.ltfEqBoldIn):h?s.smtBoldMode:s.ltfSmtBoldIn;
     label(X(j),Y(y),sw?'✕ '+l.name:l.name,c,sz,wt,pos==='线端外右侧'?0:l.high?-1:1,`${kind.toUpperCase()} ${l.name} @ ${price(y)}`);
   }
-  if(s.showSweepLines)r.sweeps.slice(-22).forEach(l=>link(l,'sweep'));
-  r.eq.slice(-38).forEach(l=>link(l,'eq'));r.smts.slice(s.cleanMode?-14:-24).forEach(l=>link(l,'smt'));r.ssmt.slice(s.cleanMode?-3:-8).forEach(l=>link(l,'ssmt'));
-  for(const x of [...r.dual.slice(s.cleanMode?-6:-14),...r.badges.slice(s.cleanMode?-5:-12)]){
+  shown.sweeps.slice(-22).forEach(l=>link(l,'sweep'));
+  shown.eq.slice(-38).forEach(l=>link(l,'eq'));shown.smts.slice(s.cleanMode?-14:-24).forEach(l=>link(l,'smt'));r.ssmt.slice(s.cleanMode?-3:-8).forEach(l=>link(l,'ssmt'));
+  const conf=r.badges.slice(s.cleanMode?-5:-12);      // 共振（kind 0）留到所有标签之后再画
+  for(const x of conf.filter(x=>x.kind)){
     if(x.i<floor||X(x.i)<0||X(x.i)>W)continue;
     const dual=x.kind>0&&x.kind<4, side=dual&&s.dualSwPosIn==='右走廊对齐';
-    label(side?endX:X(x.i),Y(x.p),x.text,dual?(x.kind===1?s.colDualContIn:s.colSingleRevIn):x.kind===4?s.colFirst930Inv:x.dir>0?s.colConfBullIn:s.colConfBearIn,dual?s.dualSwFontIn:s.confTxtMode==='仅大图标'?'大':s.confFontIn,dual?s.dualSwBoldMode:s.confBoldMode,side?0:-x.dir,x.tip);
+    label(side?endX:X(x.i),Y(x.p),x.text,dual?(x.kind===1?s.colDualContIn:s.colSingleRevIn):x.kind===4?s.colFirst930Inv:x.dir>0?s.colConfBullIn:s.colConfBearIn,dual?s.dualSwFontIn:s.confFontIn,dual?s.dualSwBoldMode:s.confBoldMode,side?0:-x.dir,x.tip);
   }
   if(s.show4hGauge&&tf<1440){
     const options=r.po3.filter(x=>x.m>tf&&x.m<=1440);
@@ -209,16 +279,19 @@ export function draw(g:CanvasRenderingContext2D,a:RendererLayerArgs,data?:Payloa
     line(X(n),bottom-height,X(n),bottom,ink,'- - -',2);
     if(tips)text(6,bottom-height-10,`QT ${q.code} ${q.highlight?'⚡ 3-6-9':''} · ${act[q.micro]} · 虚线为未来 ${s.qtFwdHours}h 时钟推演`,ink,s.qtBarFontIn,s.qtBarBoldMode);
   }
+  let hudRect:Rect|undefined;
   if(s.hudPosIn!=='隐藏'){
     const sz=s.mainFontIn,wt=s.boldModeIn,rowH=size(sz)+8;
     const detail=`对照 ${r.peers.join(' · ')||'无'}${r.missing.length?' · 缺 '+r.missing.join('/') : ''}`;
     g.font=font(sz,wt);const width=Math.min(W-12,Math.max(196,...r.hud.map(([,v])=>g.measureText(v).width+93),g.measureText(detail).width+20));
     const x=s.hudPosIn==='左上角'?8:W-width-8,ht=rowH*6+6;
     const y=s.hudPosIn==='右下角'?Math.max(T+4,(qt?bottom-height-(tips?24:6):B-8)-ht):T+20;
+    hudRect={x,y,w:width,h:ht};
     rect(x,y,x+width,y+ht,'#101927',.94,'───',1);
     r.hud.forEach(([k,v],j)=>{text(x+8,y+rowH*(j+.65),k,muted,sz,wt,'left',false);text(x+width-8,y+rowH*(j+.65),v,ink,sz,wt,'right',false);});
     text(x+8,y+rowH*5.65,detail,r.missing.length?'#FBBF24':'#67E8F9','小',wt,'left',false);
   }
+  drawConfluence();
   if(tip&&a.cursor){g.font=font('小','标准');const w=g.measureText(tip).width+16;const x=Math.max(2,Math.min(W-w-2,a.cursor.x+10)),y=Math.max(T+2,a.cursor.y-34);rect(x,y,x+w,y+24,'#263548',.98,'───',1);text(x+8,y+12,tip,ink,'小','标准','left',false);}
   g.restore();
 }

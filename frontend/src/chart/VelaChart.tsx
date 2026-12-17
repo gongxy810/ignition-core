@@ -11,6 +11,9 @@ import { EMA_TYPE, registerEmaIndicator } from '../indicators/ema';
 import { ICT_LP_TYPE, LP_AVAILABLE, registerIctIndicators } from '../indicators/indicators';
 import { setIctAlertSink } from '../indicators/alerts';
 import { VOLUME_TYPE, registerVolumeIndicator } from '../indicators/volume';
+import { registerTideIndicator } from '../indicators/marketTide';
+import { PULSE_TYPE, registerMicroIndicators } from '../indicators/microLayers';
+import { KEYLEVELS_TYPE, registerKeyLevels } from '../indicators/keyLevels';
 import { EVENTS_TYPE, FLOWLINES_TYPE, FLOW_TYPE, LEVELS_TYPE, registerOverlayIndicators } from '../indicators/overlays';
 import { replayBanner } from '../panel/format';
 import { liveSocket, type BarMsg } from '../services/ws';
@@ -29,10 +32,13 @@ registerIctIndicators();
 registerAio();
 registerVolumeIndicator();
 registerOverlayIndicators();
+registerTideIndicator();
+registerMicroIndicators();
+registerKeyLevels();
 registerIgnitionTheme();
 
 const PROVIDER = 'ignition';
-export const DEFAULT_INDICATORS = [EMA_TYPE, ...(LP_AVAILABLE ? [ICT_LP_TYPE] : []), LEVELS_TYPE, FLOWLINES_TYPE, EVENTS_TYPE, VOLUME_TYPE, FLOW_TYPE];
+export const DEFAULT_INDICATORS = [EMA_TYPE, ...(LP_AVAILABLE ? [ICT_LP_TYPE] : []), KEYLEVELS_TYPE, LEVELS_TYPE, FLOWLINES_TYPE, EVENTS_TYPE, VOLUME_TYPE, FLOW_TYPE, PULSE_TYPE];
 
 /**
  * 默认视口的右端：最后一个常规时段（09:30–16:00 ET）里的最后一根 K 线（开盘时刻 ms）。

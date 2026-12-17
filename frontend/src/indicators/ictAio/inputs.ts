@@ -41,8 +41,8 @@ export const groups = [
     ['showPdrSess','LTF 盘中与时段流动性',true],['colLtfBslIn','LTF BSL','#E11D48'],['colLtfSslIn','LTF SSL','#3B82F6'],['liqMinorSt','次线型','····',lines],['ltfLiqFontIn','LTF 字号','小',sizes],['ltfLiqBoldIn','LTF 粗细','标准',weights],
     ['showKeyOpens','关键开盘价',true],['openSetMode','开盘价组合','Midnight+09:30+08:30',['Midnight+09:30+08:30','Midnight+09:30','仅Midnight']],['colMidnightIn','Midnight 色','#334155'],['colOpen930In','09:30 色','#B45309'],
     ['showM5EqHl','M5 EQH / EQL / REQH / REQL',false],
-    ['showEqHl','HTF 平齐流动性',true],['colEqIn','HTF 等高低色','#0F766E'],['eqStyleIn','连线线型','───',lines],['eqWidthIn','连线宽度',1,1,3],['eqFontIn','HTF 等高低字号','小',sizes],['eqBoldMode','HTF 等高低粗细','加粗',weights],['showLtfEqHl','LTF 平齐流动性',true],['colLtfEqIn','LTF 等高低色','#14B8A6'],['ltfEqFontIn','LTF 等高低字号','小',sizes],['ltfEqBoldIn','LTF 等高低粗细','标准',weights],['reqTolAtr','平齐容差 ATR',.30,.10,.65,.01],['eqTxtPosIn','R/EQH·L 文本位置','线端外右侧',['线端外右侧','连线上下居中','起点外侧','隐藏文字']],
-    ['showSweepLines','未破极值 Sweep 猎杀连线',true],['colSweepHiIn','高点扫池色','#BE123C'],['colSweepLoIn','低点扫池色','#047857'],['sweepStyleIn','猎杀线型','····',lines],['sweepWidthIn','猎杀线宽',1,1,4],
+    ['showEqHl','HTF 平齐流动性',false],['colEqIn','HTF 等高低色','#0F766E'],['eqStyleIn','连线线型','───',lines],['eqWidthIn','连线宽度',1,1,3],['eqFontIn','HTF 等高低字号','小',sizes],['eqBoldMode','HTF 等高低粗细','加粗',weights],['showLtfEqHl','LTF 平齐流动性',false],['colLtfEqIn','LTF 等高低色','#14B8A6'],['ltfEqFontIn','LTF 等高低字号','小',sizes],['ltfEqBoldIn','LTF 等高低粗细','标准',weights],['reqTolAtr','平齐容差 ATR',.30,.10,.65,.01],['eqTxtPosIn','R/EQH·L 文本位置','线端外右侧',['线端外右侧','连线上下居中','起点外侧','隐藏文字']],
+    ['showSweepLines','未破极值 Sweep 猎杀连线',false],['colSweepHiIn','高点扫池色','#BE123C'],['colSweepLoIn','低点扫池色','#047857'],['sweepStyleIn','猎杀线型','····',lines],['sweepWidthIn','猎杀线宽',1,1,4],
   ]],
   ['G6','渐进确认 CISD · 右延防遮挡',[
     ['showM2Cisd','M2 CISD',false],['showM3Cisd','M3 CISD',false],['showM5Cisd','M5 CISD',false],
@@ -51,23 +51,23 @@ export const groups = [
   ]],
   ['G7','四指数 SMT 背离',[
     ['smtPairMode','对照指数','四指(ES·NQ·YM·RTY)',['四指(ES·NQ·YM·RTY)','三指(+YM)','双指(ES↔NQ)']],['smtTxtPosIn','文本位置','连线外上下方',['连线外上下方','终点针尖外','起点针尖外','隐藏文字']],['customPeer1','自定义本地合约 1',''],['customPeer2','自定义本地合约 2',''],
-    ['showLtfSmt','LTF 低周期 SMT',true],['colLtfSmtBear','LTF 空头色','#F59E0B'],['colLtfSmtBull','LTF 多头色','#3B82F6'],['ltfSmtStyleIn','LTF 线型','───',lines],['ltfSmtWidthIn','LTF 线宽',1,1,4],['ltfSmtFontIn','LTF 字号','小',sizes],['ltfSmtBoldIn','LTF 粗细','标准',weights],
-    ['showHtfSmt','HTF 高周期 SMT',true],['colSmtBearIn','HTF 空头色','#D97706'],['colSmtBullIn','HTF 多头色','#1D4ED8'],['smtStyleIn','HTF 线型','───',lines],['smtWidthIn','HTF 线宽',2,1,4],['smtFontIn','HTF 字号','标准',sizes],['smtBoldMode','HTF 粗细','加粗',weights],
+    ['showLtfSmt','LTF 低周期 SMT',false],['colLtfSmtBear','LTF 空头色','#F59E0B'],['colLtfSmtBull','LTF 多头色','#3B82F6'],['ltfSmtStyleIn','LTF 线型','───',lines],['ltfSmtWidthIn','LTF 线宽',1,1,4],['ltfSmtFontIn','LTF 字号','小',sizes],['ltfSmtBoldIn','LTF 粗细','标准',weights],
+    ['showHtfSmt','HTF 高周期 SMT',false],['colSmtBearIn','HTF 空头色','#D97706'],['colSmtBullIn','HTF 多头色','#1D4ED8'],['smtStyleIn','HTF 线型','───',lines],['smtWidthIn','HTF 线宽',2,1,4],['smtFontIn','HTF 字号','标准',sizes],['smtBoldMode','HTF 粗细','加粗',weights],
   ]],
   ['G8','AMT × ICT 横盘箱体',[
-    ['showMtfRange','LTF 当前周期箱体',false],['colRngBoxIn','箱体色','#F59E0B'],['rngBorderSt','线型','- - -',lines],['rngBorderW','线宽',1,1,4],['rngTxtSzIn','LTF 字号','小',sizes],['rngBoldMode','LTF 粗细','标准',weights],['colRngTxtIn','标题色','#92400E'],['rngTxtPosIn','标题位置','框外上方靠右',['框外上方靠右','框外下方靠右','框外右侧','仅显突破与诱导','隐藏文字']],
-    ['showHtfRange','HTF 上两级横盘箱体',true],['colHtfRngIn','HTF 颜色','#0284C7'],['htfRngW','HTF 线宽',2,1,4],['htfRngFontIn','HTF 字号','小',sizes],['htfRngBoldIn','HTF 粗细','加粗',weights],['rngHistMode','历史保留','保留当日已完成箱体',['保留当日已完成箱体','仅显示当前进行中']],
-    ['showJudasPin','破位回收与刺破诱导',false],['colJudasBearIn','诱导空头色','#DC2626'],['colJudasBullIn','诱导多头色','#059669'],['judasFontIn','诱导字号','小',sizes],['judasBoldMode','诱导粗细','加粗',weights],['showBrkPin','箱体突破文字',true],['brkPosIn','突破位置','突破K线上下方',['突破K线上下方','箱体外右侧']],['colBrkBullIn','突破多头色','#047857'],['colBrkBearIn','突破空头色','#BE123C'],['brkFontIn','突破字号','小',sizes],['showHtfOpenRay','4H Open 水平开盘线',false],['syncLineSt','开盘线型','- - -',lines],['syncLineW','开盘线宽',1,1,4],['colSync4hOpen','开盘线色','#B45309'],
+    ['showMtfRange','LTF 当前周期箱体',true],['colRngBoxIn','箱体色','#F59E0B'],['rngBorderSt','线型','- - -',lines],['rngBorderW','线宽',1,1,4],['rngTxtSzIn','LTF 字号','小',sizes],['rngBoldMode','LTF 粗细','标准',weights],['colRngTxtIn','标题色','#92400E'],['rngTxtPosIn','标题位置','框外上方靠右',['框外上方靠右','框外下方靠右','框外右侧','仅显突破与诱导','隐藏文字']],
+    ['showHtfRange','HTF 上两级横盘箱体',false],['colHtfRngIn','HTF 颜色','#0284C7'],['htfRngW','HTF 线宽',2,1,4],['htfRngFontIn','HTF 字号','小',sizes],['htfRngBoldIn','HTF 粗细','加粗',weights],['rngHistMode','历史保留','保留当日已完成箱体',['保留当日已完成箱体','仅显示当前进行中']],
+    ['showJudasPin','破位回收与刺破诱导',true],['colJudasBearIn','诱导空头色','#DC2626'],['colJudasBullIn','诱导多头色','#059669'],['judasFontIn','诱导字号','小',sizes],['judasBoldMode','诱导粗细','加粗',weights],['showBrkPin','箱体突破文字',true],['brkPosIn','突破位置','突破K线上下方',['突破K线上下方','箱体外右侧']],['colBrkBullIn','突破多头色','#047857'],['colBrkBearIn','突破空头色','#BE123C'],['brkFontIn','突破字号','小',sizes],['showHtfOpenRay','4H Open 水平开盘线',false],['syncLineSt','开盘线型','- - -',lines],['syncLineW','开盘线宽',1,1,4],['colSync4hOpen','开盘线色','#B45309'],
   ]],
   ['G9','亚 / 欧 / 美盘与全时段 Macro Time',[
     ['enableAsiaSess','亚盘 20:00–00:00 ET',true],['asiaBoxMode','亚盘背景','仅高低流动性',['仅高低流动性','叠加时段背景框']],['colAsiaSess','亚盘色','#64748B'],['enableLonSess','伦敦 02:00–05:00 ET',true],['lonBoxMode','欧盘背景','仅高低流动性',['仅高低流动性','叠加时段背景框']],['colLonSess','欧盘色','#0284C7'],['enableNySess','纽约 08:30–16:00 ET',true],['nyBoxMode','美盘背景','仅高低流动性',['仅高低流动性','叠加时段背景框']],['colNySess','美盘色','#D97706'],
-    ['showMacroBoxes','ICT Macro 时段框',true],['colMacroIn','Macro 边框色','#64748B'],['macroBorderSt','边框线型','- - -',lines],['showMacroLabels','Macro 文字标签',false],['macroTxtPosIn','文本位置','框外顶部居中',['框外顶部居中','框外底部居中','框外顶部靠左','框内左上','隐藏文字']],['macroFontIn','字号','小',sizes],['macroBoldMode','字重','标准',weights],['colMacroTxtIn','文本颜色','#475569'],
+    ['showMacroBoxes','ICT Macro 时段框',false],['colMacroIn','Macro 边框色','#64748B'],['macroBorderSt','边框线型','- - -',lines],['showMacroLabels','Macro 文字标签',false],['macroTxtPosIn','文本位置','框外顶部居中',['框外顶部居中','框外底部居中','框外顶部靠左','框内左上','隐藏文字']],['macroFontIn','字号','小',sizes],['macroBoldMode','字重','标准',weights],['colMacroTxtIn','文本颜色','#475569'],
     ['macGrpAsia','亚盘 Macro 组',false],['mac1950','19:50–20:10 · Asia Open',true],['mac2350','23:50–00:10 · Midnight',true],['macGrpLon','欧盘 Macro 组',false],['mac0150','01:50–02:10 · London Open',true],['mac0233','02:33–03:00 · London Killzone',true],['mac0403','04:03–04:30 · London Close',true],
     ['macGrpNy','纽约 Macro 组',true],['mac0850','08:50–09:10 · NY Pre-Market',true],['mac0950','09:50–10:10 · NY Opening Bell',true],['mac1050','10:50–11:10 · NY Late Morning',true],['mac1150','11:50–12:10 · NY Lunch',true],['mac1310','13:10–13:40 · NY Afternoon',true],['mac1350','13:50–14:10 · NY PM Trend',true],['mac1515','15:15–15:45 · NY MOC Closing',true],
   ]],
   ['G0','Daye 季度理论 · QT 五层序列色带',[
     ['showQtMicro','Micro 22.5m 色带',false],['showQtNano','Nano 5.625m 色带',false],
-    ['showQtBottomBar','五层时间轴贴底色带',true],['qtHistMode','历史保留','保留前1个Session+当前',['保留前1个Session+当前','保留前2个Session+当前','仅当前Session']],['qtFwdHours','提前推演（小时）',3,1,8],['qtBarFontIn','色带字号','小',sizes],['qtBarBoldMode','色带字重','加粗',weights],['qtGapPctIn','距低点 %',3.5,1,16,.1],['qtHgtPctIn','总高度 %',16,6,28,.1],['qt369Mode','高亮与提示','3-6-9高亮+实战提示',['3-6-9高亮+实战提示','仅高亮3-6-9数字和','仅显示序列号']],
+    ['showQtBottomBar','五层时间轴贴底色带',false],['qtHistMode','历史保留','保留前1个Session+当前',['保留前1个Session+当前','保留前2个Session+当前','仅当前Session']],['qtFwdHours','提前推演（小时）',3,1,8],['qtBarFontIn','色带字号','小',sizes],['qtBarBoldMode','色带字重','加粗',weights],['qtGapPctIn','距低点 %',3.5,1,16,.1],['qtHgtPctIn','总高度 %',16,6,28,.1],['qt369Mode','高亮与提示','3-6-9高亮+实战提示',['3-6-9高亮+实战提示','仅高亮3-6-9数字和','仅显示序列号']],
     ['enableQtSsmt','季度跨季极值裂痕 SSMT',true],['ssmtStyleIn','SSMT 线型','- - -',lines],['ssmtWidthIn','SSMT 线宽',1,1,4],['colSsmtBearIn','SSMT 空头色','#9A3412'],['colSsmtBullIn','SSMT 多头色','#1E40AF'],['showTrueOpens','TSO / T90mO True Open',false],
   ]],
 ] as const satisfies readonly (readonly [string,string,readonly Field[]])[];
@@ -86,8 +86,39 @@ export function normalize(values: Record<string, unknown>): Settings {
   }
   return out as Settings;
 }
+/** 2026-12-16：五层 QT 贴底色带与 HTF 上两级横盘箱体默认改为关闭。已保存过设置的用户只迁移一次（之后手动开启的不再覆盖）。 */
+const MIGRATE_KEY = `${STORE_KEY}:off-qtbar-htfrange-v1`;
+/** 2026-12-16：LTF 箱体、诱导/突破文字、Macro 标签、M5 CISD 默认恢复开启；已保存设置的用户一次性迁移。 */
+const MIGRATE_ON_KEY = `${STORE_KEY}:on-box-macro-m5cisd-v1`;
+/** 2026-12-16：净图默认——这些只是画面开关，关闭后照常计算并参与共振；已保存设置的用户一次性迁移，之后尊重手动修改。 */
+const MIGRATE_CLEAN_KEY = `${STORE_KEY}:clean-visual-v1`;
+export const CLEAN_OFF = ['showLtfSmt','showHtfSmt','showEqHl','showLtfEqHl','showM5EqHl','showSweepLines','showMacroBoxes','showMacroLabels','showM5Cisd'] as const;
 export function load(): Settings {
-  try { return normalize(JSON.parse(localStorage.getItem(STORE_KEY) || '{}')); } catch { return {...defaults}; }
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORE_KEY) || '{}') as Record<string, unknown>;
+    if (localStorage.getItem(MIGRATE_KEY) === null) {
+      if (Object.keys(raw).length) {
+        raw.showQtBottomBar = false; raw.showHtfRange = false;
+        localStorage.setItem(STORE_KEY, JSON.stringify(raw));
+      }
+      localStorage.setItem(MIGRATE_KEY, '1');
+    }
+    if (localStorage.getItem(MIGRATE_ON_KEY) === null) {
+      if (Object.keys(raw).length) {
+        raw.showMtfRange = true; raw.showJudasPin = true; raw.showMacroLabels = true; raw.showM5Cisd = true;
+        localStorage.setItem(STORE_KEY, JSON.stringify(raw));
+      }
+      localStorage.setItem(MIGRATE_ON_KEY, '1');
+    }
+    if (localStorage.getItem(MIGRATE_CLEAN_KEY) === null) {
+      if (Object.keys(raw).length) {
+        for (const k of CLEAN_OFF) raw[k] = false;
+        localStorage.setItem(STORE_KEY, JSON.stringify(raw));
+      }
+      localStorage.setItem(MIGRATE_CLEAN_KEY, '1');
+    }
+    return normalize(raw);
+  } catch { return {...defaults}; }
 }
 let current = load();
 const listeners = new Set<() => void>();

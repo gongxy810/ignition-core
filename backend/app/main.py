@@ -33,6 +33,7 @@ from app.sources.nightwatch_stream import NightwatchStreams
 from app.services.analytics_service import AnalyticsService
 from app.services.dealer_gex_service import DealerGexService, in_session
 from app.services.exposure_service import ExposureService
+from app.services.micro_service import MicroService
 from app.services.kline_backfill import KlineBackfill
 from app.services.heatmap_service import HeatmapService
 from app.services.structure_service import StructureService
@@ -226,6 +227,11 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         analytics.vendor_heatmap = vendor_heatmap
         expo = ExposureService(s, hub, main_db, chain, klines, busy=lambda: replay.status == "loading")  # 规格 1.1 五种敞口 / 动态头寸 / 历史快照
         chain.listeners.append(expo.on_chain)
+        analytics.positions_fn = lambda t: expo._state.get(t)   # 5.4 本地 VEX 的订单流 Q̂（只读已有状态）
+        micro = MicroService(s, hub, main_db, klines, expo)
+        micro.iv_hist_fn = lambda t: analytics._iv_hist.get(t, ())
+        vol.rnd.walls_fn = micro.wall_inputs   # Flow Pulse / Liq-Flex / 高阶 Greeks（只读，并入单体）
+        chain.listeners.append(micro.on_chain)
         structure = StructureService(s, expo, klines, chain, providers=providers, moomoo=moomoo)  # 规格 1.2 结构点位（0 units）
         chain.listeners.append(structure.on_chain)
         heatmap = HeatmapService(s, hub, expo, klines, surface=lambda t: analytics.surface.get(t),
@@ -285,7 +291,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
                                   analytics=analytics, replay=replay, tape=tape, scanner=scanner, providers=providers, gapfill=gapfill,
                                   backfill=backfill, terminal=terminal, exposures=expo, structure=structure,
                                   heatmap=heatmap, time_sales=time_sales, uoa=uoa,
-                                  flow_panel=flow_panel, vol=vol, vendor_heatmap=vendor_heatmap)
+                                  flow_panel=flow_panel, vol=vol, vendor_heatmap=vendor_heatmap, micro=micro)
         # SQLite reads and feed processing compete for the GIL on Windows.
         previous_interval = sys.getswitchinterval()
         sys.setswitchinterval(min(previous_interval, 0.001))
@@ -452,7 +458,8 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         return {"streams": a.streams.snapshot(), "moomoo": a.router.snapshot().get("moomoo"),
                 "chain": {"runs": a.chain.runs, "errors": a.chain.last_error, "timeouts": a.chain.timeouts, "restarts": a.chain.restarts,
                           "ok_age_s": {k: round(time.monotonic() - v, 1) for k, v in a.chain.last_ok.items()}},
-                "orderflow": {"rows": a.flow.rows_processed, "bad_rows": a.flow.bad_rows, "gaps": a.flow.gaps[-10:]},
+                "orderflow": {"rows": a.flow.rows_processed, "bad_rows": a.flow.bad_rows, "gaps": a.flow.gaps[-10:],
+                              "write": a.flow.write_stats},
                 "nightwatch": {"discover": a.nightwatch.discover_info, "not_modified_304": a.nightwatch.not_modified,
                                "halted_day": a.nightwatch.halted_day, "last_codes": a.nightwatch.last_codes,
                                "degraded": {k: v[1] for k, v in a.nightwatch.degraded.items()}},
@@ -766,6 +773,28 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         return {"ticker": t, "status": lv.get("status"), "by_strike": lv.get("by_strike"),
                 "totals": lv.get("totals"), "params": lv.get("params")}
 
+    @app.get("/api/pulse")
+    async def flow_pulse_view(ticker: str, day: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$")):
+        """任务 1：Flow Pulse 四门脉冲（⚡点火 / ↺反转）+ OTM 翼部 / Bid 卖单遥测 + 事件日志 / 图表标记。只读，OBSERVATION_ONLY。
+        day=YYYY-MM-DD 回放该日全天；首次计算较久时先返回 status=building 与 progress。"""
+        t = _ticker(ticker)
+        try:
+            return await asyncio.to_thread(st().micro.pulse_view, t, day)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/microstructure")
+    async def microstructure_view(ticker: str):
+        """任务 2：0DTE Liq/Flex 盘口微结构（含 size_backed 护栏 / 低频采样标记 / 已验证拐点信号）。"""
+        return await asyncio.to_thread(st().micro.micro_view, _ticker(ticker))
+
+    @app.get("/api/hgreeks")
+    async def hgreeks_view(ticker: str, delta_spot_pct_5m: float = 0.0, delta_iv_pts_5m: float = 0.0):
+        """任务 4：高阶 Greeks / 三因子对冲流（Charm 双口径）/ RND 墙体防坍缩 / Speed Cliff / Zomma Flip / 情景推演。"""
+        t = _ticker(ticker)
+        return await asyncio.to_thread(lambda: st().micro.hgreeks_view(
+            t, delta_spot_pct_5m=delta_spot_pct_5m, delta_iv_pts_5m=delta_iv_pts_5m))
+
     @app.get("/api/structure-levels")
     async def structure_levels(ticker: str, model: str = "naive"):
         """规格 1.2 关键市场结构点位（本机计算，只读内存）。model=naive|orderflow 为 Q̂ 口径；/api/levels 不变。"""
@@ -787,13 +816,17 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
 
     @app.get("/api/pressure-map")
     async def pressure_map(ticker: str, lens: str = "gamma", scope: str = "all", mode: str = "continuous_chain",
-                           model: str = "orderflow", granularity: int = 1, at: str | None = None):
+                           model: str = "orderflow", granularity: int = 1, at: str | None = None,
+                           since: int | None = None):
         """规格 1.3 时空对冲压力热力图（只读内存；回放点未算好时排队并返回 status=computing）。
-        矩阵为 base64 小端 float32 / int8，行 = 价格升序，列 = cols。新帧经 /ws `pressure:{T}` 通知。"""
+        矩阵为 base64 小端 float32 / int8，行 = 价格升序，列 = cols。新帧经 /ws `pressure:{T}` 通知。
+        since=<上次响应的 version>：只返回当前分钟列的变化（delta=true）；条件不满足时自动退回整图。"""
         t = _ticker(ticker)
         try:
-            return JSONResponse(st().heatmap.view(t, lens=lens, scope=scope, mode=mode, model=model,
-                                                  granularity=granularity, at=at))
+            from starlette.concurrency import run_in_threadpool
+            hm = st().heatmap
+            return JSONResponse(await run_in_threadpool(
+                lambda: hm.view(t, lens=lens, scope=scope, mode=mode, model=model, granularity=granularity, at=at, since=since)))
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
 

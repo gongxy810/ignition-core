@@ -29,6 +29,13 @@ export function fvg(a:Bar,c:Bar,min:number,start:number,end:number,tf:number,day
   if(!up && a.low-c.high<min)return;
   return zone(up?c.low:a.low,up?a.high:c.high,up?1:-1,start,end,tf,day,first?'first':'fvg');
 }
+/** 共振「FVG」维度，Pine 原文第 1188–1191 行：未失效 / 未反转的 M5 及以上缺口（或 09:30 首缺口）被回踩 ≥35% 且收盘未穿越。
+ *  与 updateZone 的作废判定相互独立：原版先登记回踩、再判作废，同一根可以两者同时成立。 */
+export function ceTouched(z:Zone,b:Bar,i:number,day:number) {
+  const first=z.kind==='first',span=z.top-z.bottom;
+  if(z.kind==='gap'||z.inverted>=0||first&&z.day<day||!first&&rank(z.tf)<100||i<=z.created||i<=z.start+2)return false;
+  return z.dir===1?b.low<=z.top-.35*span&&b.close>=z.bottom:b.high>=z.bottom+.35*span&&b.close<=z.top;
+}
 export function updateZone(z:Zone,b:Bar,i:number,day:number,s:Settings,tf:number,atr:number,a15:number,prev:number,chg5:boolean,chg15:boolean) {
   const first=z.kind==='first', gap=z.kind==='gap', span=z.top-z.bottom, bull=z.dir===1, inv=z.inverted>=0;
   if((first||inv)&&z.day<day)return 'remove';

@@ -147,6 +147,16 @@ async def test_stage2_end_to_end(stage2):
         # 进程启动后的第一根与库里同分钟旧 K 线合并（临时副本里本就有 15:01 这根）：收盘取新值、低点含新低、无成交量
         assert bar["close"] == 6999.0 and bar["low"] <= 6999.0 and bar["high"] >= 7003.5 and bar["volume"] is None
 
+        # Flow Pulse 回放：指定日从本地库重算；未来日 / 非法日期不报 500
+        pulse = {}
+        async def replayed():
+            pulse.update((await c.get("/api/pulse", params={"ticker": "SPY", "day": "2026-12-10"})).json())
+            return pulse["status"] != "building"
+        assert await _until(replayed, 30)
+        assert pulse["status"] == "ok" and pulse["day"] == "2026-12-10" and {"markers", "otm_wing", "bid_telemetry"} <= set(pulse)
+        assert (await c.get("/api/pulse", params={"ticker": "SPY", "day": "2099-01-05"})).json()["status"] == "no_session"
+        assert (await c.get("/api/pulse", params={"ticker": "SPY", "day": "2026-13-40"})).status_code == 400
+
         lag = (await c.get("/api/health")).json()["loop_lag_ms"]
         assert lag["max"] < 250, lag
     assert {s["channel"] for s in up.subs} == {"flow", "index-price"}

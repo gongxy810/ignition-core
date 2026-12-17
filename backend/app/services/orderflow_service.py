@@ -44,6 +44,8 @@ def _engine_sig() -> str:
         return "nosig"
 
 
+SNAPSHOT_KEEP_PREV = 1      # 保留前 1 个交易日的引擎快照（只读备查，不会被当日启动载入：_load_snapshot 校验 day）
+WRITE_WARN_EVERY_S = 30.0   # flow_live 持续写失败时的日志限频
 GAP_ALERT_S = 180.0   # 盘中全标的 3 分钟没有任何成交 = 断流（WS 断线 / 进程停摆 / 重启空窗），不是「真实 0 净流」
 
 
@@ -67,6 +69,10 @@ class OrderflowService:
         self.snap_stats = {"loaded": [], "saved_at": None, "replayed_rows": 0, "replay_s": None, "core_ready_s": None}
         self.core_ready = threading.Event()  # 核心标的当日回放完成（逐笔簿预热等它，避免两路同时抢 GIL）
         self.sink = None     # 规格 2.3 面板（FlowPanelService）：on_reset / on_seed / on_contrib，均为 O(1) 或一次性
+        # flow_live 写库健康：任何一批写失败都会让「引擎有、库没有」（12-15 事故）→ 计数 + 持续告警 + /api/feed-health 暴露
+        self.write_stats = {"batches_ok": 0, "batches_failed": 0, "rows_ok": 0, "rows_failed": 0, "consecutive_failures": 0,
+                            "last_error": None, "last_error_at": None, "last_ok_at": None, "alerting": False}
+        self._write_warn_at = 0.0
         self.gaps: list[dict] = []        # 实时流断档记录（含重启空窗）：{from, to, secs, kind}，供 /api/feed-health 与运维排查
         self._boot_last = None
         self._live_last = None             # 全标的最新一笔成交时间（含启动回放的尾部），用来发现 ≥ GAP_ALERT_S 的断档
@@ -142,7 +148,42 @@ class OrderflowService:
             if persist:
                 to_store.append((p.uid, day, p.ticker, p.ts.isoformat(), json.dumps(row, default=str)))
         if to_store and self.persist:
-            self.store.submit(lambda con: self._write_flow(con, to_store))
+            self._submit_write(to_store)
+
+    def _submit_write(self, rows: list[tuple]) -> None:
+        """入写队列并盯住结果：失败（磁盘 / 锁 / 队列已关闭）不再静默。"""
+        n = len(rows)
+        try:
+            fut = self.store.submit(lambda con: self._write_flow(con, rows))
+        except Exception as e:  # noqa: BLE001  （存储已关闭等）
+            self._on_write_done(n, e)
+            return
+        fut.add_done_callback(lambda f: self._on_write_done(n, f.exception()))
+
+    def _on_write_done(self, n: int, err: BaseException | None) -> None:
+        """写线程里回调：只做计数与限频日志，O(1)。"""
+        w = self.write_stats
+        now = time.time()
+        if err is None:
+            w["batches_ok"] += 1
+            w["rows_ok"] += n
+            w["last_ok_at"] = now
+            if w["consecutive_failures"]:
+                log.warning("flow_live 写库恢复（此前连续失败 %d 批，累计丢 %d 行；丢失的逐笔不会自动补回，见 /api/feed-health.orderflow.write）",
+                            w["consecutive_failures"], w["rows_failed"])
+            w["consecutive_failures"] = 0
+            w["alerting"] = False
+            return
+        w["batches_failed"] += 1
+        w["rows_failed"] += n
+        w["consecutive_failures"] += 1
+        w["last_error"] = f"{type(err).__name__}: {err}"[:200]
+        w["last_error_at"] = now
+        w["alerting"] = True
+        if now - self._write_warn_at >= WRITE_WARN_EVERY_S or w["consecutive_failures"] == 1:   # 首次立即报，之后每 30 s 一条汇总
+            self._write_warn_at = now
+            log.error("flow_live 写库失败！本批 %d 行未入库（连续 %d 批，累计 %d 批 / %d 行）：%s —— 引擎内存仍在累计，但重启后这些成交会缺失",
+                      n, w["consecutive_failures"], w["batches_failed"], w["rows_failed"], w["last_error"])
 
     def _note_live(self, ts) -> None:
         """实时成交到达：与上一笔（或启动回放的最后一笔）间隔过长且都在 RTH → 记为断档并告警。"""
@@ -201,9 +242,10 @@ class OrderflowService:
         d = self.snapshot_dir / day
         try:
             d.mkdir(parents=True, exist_ok=True)
-            for old in self.snapshot_dir.iterdir():  # 只留当日
-                if old.is_dir() and old.name != day:
-                    shutil.rmtree(old, ignore_errors=True)
+            # 当日 + 最近 SNAPSHOT_KEEP_PREV 个更早的日期目录；更早的才清理（12-15 事故：收盘后第一次保存就把前一日快照删光了）
+            prev = sorted((x for x in self.snapshot_dir.iterdir() if x.is_dir() and x.name < day), key=lambda x: x.name, reverse=True)
+            for old in prev[SNAPSHOT_KEEP_PREV:]:
+                shutil.rmtree(old, ignore_errors=True)
         except OSError as e:
             log.warning("flow 快照目录不可写 %s: %s", d, e)
             return 0

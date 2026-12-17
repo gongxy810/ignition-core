@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -40,6 +42,12 @@ WRITER_PRAGMAS = (
 )
 
 _STOP = object()
+
+# 单表 "SELECT cols FROM t WHERE ... [ORDER BY rowid]" 可改写成按 rowid 分页的短读事务（见 iter_query）。
+_PAGEABLE = re.compile(r"^\s*SELECT\s+(?P<cols>.+?)\s+FROM\s+(?P<tbl>\w+)\s+WHERE\s+(?P<where>.+?)"
+                       r"(?:\s+ORDER\s+BY\s+rowid\s*)?$", re.I | re.S)
+# -wal 超过此大小 → 紧急 checkpoint(RESTART)；2026-12-16 事故：WAL 被长读事务钉住涨到 33GB
+WAL_EMERGENCY_BYTES = 512 * 1024 * 1024
 
 
 @dataclass
@@ -78,6 +86,7 @@ class SqliteStore:
         self._writer: threading.Thread | None = None
         self._ckpt: threading.Thread | None = None
         self._start_error: BaseException | None = None
+        self.wal_emergency_bytes = WAL_EMERGENCY_BYTES
 
     # ---------------- 生命周期 ----------------
     def start(self) -> "SqliteStore":
@@ -208,11 +217,22 @@ class SqliteStore:
                 job.fut.set_exception(err) if err is not None else job.fut.set_result(r)
 
     # ---------------- checkpoint ----------------
+    def wal_bytes(self) -> int:
+        try:
+            return os.path.getsize(str(self.path) + "-wal")
+        except OSError:
+            return 0
+
     def checkpoint_passive(self) -> tuple | None:
+        """PASSIVE checkpoint；若 -wal 已超过紧急线（说明有读者钉住了 WAL），改用 RESTART（会等读者最多 busy_timeout，
+        同时让写线程下一次写入从头复用 WAL），仍失败只告警，下个周期再试。"""
         con = sqlite3.connect(self.path, isolation_level=None, timeout=5.0)
         try:
             con.execute("PRAGMA busy_timeout=5000")
-            r = con.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            mode = "RESTART" if self.wal_bytes() > self.wal_emergency_bytes else "PASSIVE"
+            r = con.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+            if mode == "RESTART":
+                log.warning("%s -wal=%.0fMB 超过紧急线，已执行 RESTART checkpoint: %s", self.name, self.wal_bytes() / 1e6, tuple(r))
             self.stats.last_checkpoint, self.stats.last_checkpoint_at = r, time.time()
             return r
         finally:
@@ -223,7 +243,7 @@ class SqliteStore:
             try:
                 self.checkpoint_passive()
             except sqlite3.Error as e:
-                log.warning("%s PASSIVE checkpoint 失败: %s", self.name, e)
+                log.warning("%s checkpoint 失败: %s", self.name, e)
 
     # ---------------- 读 ----------------
     def _reader(self) -> sqlite3.Connection:
@@ -242,13 +262,32 @@ class SqliteStore:
         return self._reader().execute(sql, tuple(params or ())).fetchall()
 
     def iter_query(self, sql: str, params: Iterable | None = None, chunk: int = 5000):
-        """同步分块读（工作线程里调用，大表不一次性 fetchall）。"""
-        cur = self._reader().execute(sql, tuple(params or ()))
+        """同步分块读（工作线程里调用，大表不一次性 fetchall）。
+
+        关键：**每个分块是独立的短读事务**。旧实现把一个游标拖过整日百万行（消费方还会 sleep 让出 GIL），
+        整个遍历期间读快照一直钉住 WAL，PASSIVE checkpoint 追不上、WAL 无法复位，-wal 涨到 33GB。
+        现在单表 `SELECT .. FROM t WHERE ..[ORDER BY rowid]` 会被改写成 `rowid>? ORDER BY rowid LIMIT ?` 逐块取，
+        块与块之间不持有任何读事务；结果多一列 `__rid`。无法改写的 SQL 退回单游标流式（不建议再用于大表）。"""
+        params = tuple(params or ())
+        m = _PAGEABLE.match(sql)
+        if not m or re.search(r"\bLIMIT\b|\bGROUP\s+BY\b|\bJOIN\b|\bORDER\s+BY\b", m["where"], re.I):
+            cur = self._reader().execute(sql, params)
+            while True:
+                rows = cur.fetchmany(chunk)
+                if not rows:
+                    return
+                yield from rows
+        paged = (f"SELECT rowid AS __rid, {m['cols']} FROM {m['tbl']} WHERE ({m['where']}) AND rowid>? "
+                 f"ORDER BY rowid LIMIT ?")
+        last = -1
         while True:
-            rows = cur.fetchmany(chunk)
+            rows = self._reader().execute(paged, params + (last, chunk)).fetchall()
             if not rows:
                 return
+            last = rows[-1]["__rid"]
             yield from rows
+            if len(rows) < chunk:
+                return
 
     async def aquery(self, sql: str, params: Iterable | None = None) -> list[sqlite3.Row]:
         return await asyncio.to_thread(self.query, sql, params)
@@ -260,5 +299,6 @@ class SqliteStore:
             "jobs_done": s.jobs_done, "batches": s.batches, "max_batch": s.max_batch, "errors": s.errors,
             "last_error": s.last_error, "last_checkpoint": list(s.last_checkpoint) if s.last_checkpoint else None,
             "last_checkpoint_at": s.last_checkpoint_at,
+            "wal_bytes": self.wal_bytes(),
             "writer_alive": bool(self._writer and self._writer.is_alive()),
         }

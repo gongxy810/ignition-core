@@ -69,19 +69,21 @@ describe('ICT-AIO v21.2',()=>{
   it('仅本地可用对照、SMT 几何与双指扫池',()=>{
     expect(peerPlan('SPY',['QQQ','SPY'],{...defaults,customPeer1:'ABC'})).toEqual({names:['QQQ'],missing:['ABC','YM1!','RTY1!']});
     expect(peerPlan('QQQ',['SPX','SPY'],defaults).names).toEqual(['SPX']);
+    expect(peerPlan('SPX',['QQQ','IWM','SPX'],defaults)).toEqual({names:['QQQ','IWM'],missing:['YM1!']});
     expect(divergence(true,100,101,{QQQ:bar(0)},{QQQ:bar(1,99,101)})).toBe('QQQ');
     expect(clean([bar(0),bar(1,103,105,99,104),bar(2)],{a:0,b:2,p:102,q:102,high:true,name:'',rank:50},.1)).toBe(false);
     const dp=new DualPool('盘前池');dp.add(bar(0),bar(0),0);
     const up=bar(1,102,104,101,103);dp.check(up,up,1,1,1,0,'SPY','QQQ');expect(dp.check(up,up,2,1,1,0,'SPY','QQQ')[0].kind).toBe(1);
     expect(macroAt(590,defaults)).toBe('Macro 09:50');expect(macroAt(0,defaults)).toBe('');expect(macroAt(0,{...defaults,macGrpAsia:true})).toBe('Macro 23:50');
   });
-  const quiet=['showMtfRange','showJudasPin','showCurTfFvg','showLtfIfvg','showLtfDispFvg','showFirst930',
-    'showM2Fvg','showM3Fvg','showM5Fvg','showLtfCisd','showM2Cisd','showM3Cisd','showM5Cisd',
-    'showM5EqHl','showMacroLabels','showQtMicro','showQtNano'] as const;
-  it('默认关闭短周期标记，保留高周期、Macro 框和 QT 主色带',()=>{
+  const quiet=['showCurTfFvg','showLtfIfvg','showLtfDispFvg','showFirst930',
+    'showM2Fvg','showM3Fvg','showM5Fvg','showLtfCisd','showM2Cisd','showM3Cisd',
+    'showM5Cisd','showEqHl','showLtfEqHl','showLtfSmt','showHtfSmt','showSweepLines','showMacroBoxes','showMacroLabels',
+    'showM5EqHl','showQtMicro','showQtNano'] as const;
+  it('默认关闭短周期标记，保留高周期与中文核心信号',()=>{
     for(const k of quiet)expect(defaults[k],k).toBe(false);
-    expect(defaults).toMatchObject({showHtfRange:true,showHtfFvg:true,showHtfIfvg:true,
-      showHtfCisd:true,showEqHl:true,showMacroBoxes:true,showQtBottomBar:true});
+    expect(defaults).toMatchObject({showMtfRange:true,showJudasPin:true,showBrkPin:true,showConfBadges:true,showHtfRange:false,showHtfFvg:true,showHtfIfvg:true,
+      showHtfCisd:true,showQtBottomBar:false});
     for(const m of [1,2,3,5,15,60,240,1440]){
       for(const inverted of [-1,3]){
         const z={...zone(103,102,1,0,2,m,3),inverted};
@@ -92,7 +94,7 @@ describe('ICT-AIO v21.2',()=>{
   });
   it('低周期可单独开启且不放行相邻周期',()=>{
     for(const m of [2,3,5] as const){
-      const settings={...defaults,[`showM${m}Fvg`]:true,[`showM${m}Cisd`]:true};
+      const settings={...defaults,showM5Cisd:false,[`showM${m}Fvg`]:true,[`showM${m}Cisd`]:true};
       for(const n of [2,3,5]){
         expect(cisdEnabled(settings,n,1)).toBe(m===n);
         const z=zone(103,102,1,0,2,n,3);
@@ -111,7 +113,7 @@ describe('ICT-AIO v21.2',()=>{
     expect(zones(true)).toHaveLength(1);
   });
   it('十组全量字段、预览、默认、保存及取消',()=>{
-    localStorage.clear();settings.set(defaults);const el=document.body.appendChild(document.createElement('div')),root=createRoot(el);
+    localStorage.clear();load();settings.set(defaults);const el=document.body.appendChild(document.createElement('div')),root=createRoot(el);
     const close=vi.fn();const show=(key:number)=>act(()=>root.render(<IctAioSettingsModal key={key} ticker="SPY" close={close}/>));
     const click=(name:string)=>act(()=>{(document.querySelector(`[name=${name}]`) as HTMLInputElement).click();});
     const command=(text:string)=>act(()=>[...document.querySelectorAll('footer button')].find(b=>b.textContent?.includes(text))!.dispatchEvent(new MouseEvent('click',{bubbles:true})) as unknown as void);

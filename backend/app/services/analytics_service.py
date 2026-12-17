@@ -153,6 +153,14 @@ class AnalyticsService:
     def ensure_schema(self):
         return self.store.submit(lambda c: [c.execute(x) for x in DDL])
 
+    positions_fn = None      # main.py 注入：t → DayPositions | None（只读取已有状态，不触发补算）
+
+    def _positions_of(self, t):
+        try:
+            return self.positions_fn(t) if self.positions_fn else None
+        except Exception:  # noqa: BLE001
+            return None
+
     # ------------------------------------------------------------ 链刷新后
     async def on_chain(self, ticker, chain, spot, lv, now) -> None:
         res = await asyncio.to_thread(self._chain_work, ticker, chain, spot, lv, now)
@@ -168,14 +176,16 @@ class AnalyticsService:
         pin = self._pin_inputs(chain, spot, now, t)
         # 5.4 Vanna：本地 BS 公式直接用链快照算 VEX$,1vol（chain 总计缺失时兜底），并落 vex_history 供盘后回测
         try:
-            lv_vex = local_vex_1vol_usd(chain, spot, now, r=self.s.RATE_R, q=self.s.div_yield(t), mins_per_year=annual_minutes(t))
+            lv_vex = local_vex_1vol_usd(chain, spot, now, r=self.s.RATE_R, q=self.s.div_yield(t), mins_per_year=annual_minutes(t),
+                                        positions=self._positions_of(t))
         except Exception as e:  # noqa: BLE001
             lv_vex = {"status": "unavailable", "value": None, "detail": f"{type(e).__name__}: {e}"}
         if lv_vex.get("value") is not None:
             self.vex_local[t] = {"day": today.isoformat(), "ts": now.timestamp(), "value": lv_vex["value"]}
             if self.store is not None:
                 self.store.submit_sql("INSERT OR REPLACE INTO vex_history(ticker,day,ts,vex_1vol_usd,source,spot) VALUES(?,?,?,?,?,?)",
-                                      (t, today.isoformat(), int(now.timestamp()), lv_vex["value"], "local_bs", spot))
+                                      (t, today.isoformat(), int(now.timestamp()), lv_vex["value"],
+                                       "local_bs" if lv_vex.get("source") != "orderflow" else "local_bs_orderflow", spot))
         with self._lock:
             self.surface[t] = {**surf, "day": today.isoformat(), "ticker": t, "chain_spot": spot, "chain": chain}
             self.pin[t] = dict(pin, day=today.isoformat())
@@ -653,7 +663,7 @@ class AnalyticsService:
                     break
                 st["rowid"] = rows[-1][0]
                 new, _ = sweep_proxy_fills([x for x in (json.loads(r[1]) for r in rows) if x.get("asset_class") in (None, "option")],
-                                           lambda _ts: spot)
+                                           lambda _ts: spot, r=self.s.RATE_R, mins_per_year=annual_minutes(t))
                 st["fills"].extend(new)
                 if len(rows) < 5000:
                     break
@@ -663,7 +673,7 @@ class AnalyticsService:
         if not st["fills"]:      # flow_live 里还没有任何 has_sweep 行：没有输入就是无数据，不假装「运行」
             return dict(sg.WHALE_SWEEP_UNAVAILABLE, missing=["sweep_fills(flow_live 暂无 has_sweep 行)"], proxy=True)
         res = self._scan_sweeps(t, now, mi, st["fills"], allow)
-        res = dict(res, proxy=True, basis="flow_live has_sweep 代理（无逐笔交易所 / ISO）")
+        res = dict(res, proxy=True, basis="flow_live has_sweep 代理（无逐笔交易所 / ISO）", proxy_mode=True, venue_verified=False)
         st["at"], st["result"] = mono, dict(res)
         return res
 

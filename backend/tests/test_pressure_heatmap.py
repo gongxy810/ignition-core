@@ -365,3 +365,156 @@ def test_etf_charm_ten_minutes_only():
     ref = compute_chain_exposures(S, b.strike, b.rem/98280, R, Q, b.iv, b.is_call, b.Q[:, 0],
                                   mins_per_year=98280, charm_dt_mins=10., ln_max=None)
     assert f[3, 0, 0, 0] == pytest.approx(sum(ref['chex_15m_usd']))
+
+
+# ---------------- 方案 A：实时最新列 / 方案 C：增量协议 ----------------
+def _live(svc, t="SPY"):
+    svc._last_live.clear()
+    return svc.live_refresh(t)
+
+
+def _primed(settings, minute=30):
+    now = [OPEN + timedelta(minutes=minute, seconds=6)]
+    svc, expo = _svc(settings, now)
+    for i in (1, 2, minute):
+        now[0] = OPEN + timedelta(minutes=i, seconds=6)
+        expo.put(i)
+        svc.tick("SPY")
+    return svc, expo, now
+
+
+def test_live_column_follows_spot_without_archive(settings):
+    svc, expo, now = _primed(settings)
+    v0 = svc.view("SPY", lens="delta_pressure")
+    now[0] = OPEN + timedelta(minutes=30, seconds=40)
+    expo.put(30, spot=S + 3.0, sec=39)
+    n_books = len(svc._days["SPY"].books)
+    assert _live(svc) is True
+    assert len(svc._days["SPY"].books) == n_books                 # 没有新归档，也没碰磁盘
+    v1 = svc.view("SPY", lens="delta_pressure")
+    assert v1["version"] > v0["version"] and v1["spot"] == pytest.approx(S + 3.0) and v1["now_idx"] == 30
+    Z0, Z1 = _mat(v0), _mat(v1)
+    assert not np.allclose(Z0[:, 30], Z1[:, 30])                  # Delta Pressure 的基准随 Spot 变 → 最新列变
+    assert Z0[:, :30] == pytest.approx(Z1[:, :30], nan_ok=True)   # 历史列 / 前瞻列不动
+    assert Z0[:, 31:] == pytest.approx(Z1[:, 31:], nan_ok=True)
+    d = svc._days["SPY"]
+    b = svc._book_of("SPY", d, 30, expo.f, S + 3.0, rebuilt=False)
+    q = settings.div_yield("SPY")
+    f = ph.fields(b, d.grid, 0.0, R, q)[..., 0]
+    want = -(f[2] - ph.standing_delta(b, b.spot, 0.0, R, q)[None, :]) * d.grid[:, None]
+    assert Z1[:, 30] == pytest.approx(want[:, ph.variant("orderflow", "all")], rel=1e-4)   # 与同一 Book 的直接精算一致
+    g0, g1 = _mat(svc.view("SPY")), _mat(svc.view("SPY"))
+    assert g0[:, 30] == pytest.approx(g1[:, 30], nan_ok=True)     # Gamma 与 Spot 无关（只随 Q̂ / IV 变）
+
+
+def test_live_column_skips_new_minute_and_stale_frame(settings):
+    svc, expo, now = _primed(settings)
+    expo.put(31)                                                  # 跨分钟：交给 tick 归档 + 整图
+    now[0] = OPEN + timedelta(minutes=31, seconds=8)
+    assert _live(svc) is False
+    now[0] = OPEN + timedelta(minutes=30, seconds=59)
+    expo.put(30, sec=1)                                           # 帧已停更 58s
+    assert _live(svc) is False
+
+
+@pytest.mark.parametrize("lens", ph.LENSES)
+@pytest.mark.parametrize("g", (1, 10))
+def test_since_delta_equals_full(settings, lens, g):
+    svc, expo, now = _primed(settings, minute=30 if g == 1 else 40)
+    idx = 30 if g == 1 else 40
+    kw = dict(lens=lens, granularity=g)
+    v0 = svc.view("SPY", **kw)
+    now[0] = OPEN + timedelta(minutes=idx, seconds=40)
+    expo.put(idx, spot=S + 2.5, sec=39)
+    assert _live(svc)
+    d = svc.view("SPY", since=v0["version"], **kw)
+    full = svc.view("SPY", **kw)
+    assert d["delta"] is True and d["version"] == full["version"] and d["pos"] == [idx // g]
+    Z, C, SP, VX = (x.copy() for x in (_mat(v0), _mat(v0, "C"), _mat(v0, "speed"), _mat(v0, "vex_dir", "i1")))
+    p = d["pos"][0]
+    for a, key, dt in ((Z, "Z", "<f4"), (C, "C", "<f4"), (SP, "speed", "<f4"), (VX, "vex_dir", "i1")):
+        a[:, p] = np.frombuffer(base64.b64decode(d[key]), dt)
+    assert Z == pytest.approx(_mat(full), nan_ok=True) and C == pytest.approx(_mat(full, "C"), nan_ok=True)
+    assert SP == pytest.approx(_mat(full, "speed"), nan_ok=True)
+    assert (VX == _mat(full, "vex_dir", "i1")).all()
+    src = np.array(v0["src"]); src[p] = d["src"][0]
+    assert src.tolist() == full["src"]
+    assert d["spot"] == full["spot"] and d["strikes"] == full["strikes"] and d["candles"] == full["candles"]
+    assert len(d["Z"]) < len(full["Z"]) / 20                      # 增量体积远小于整图
+
+
+def test_since_falls_back_to_full(settings):
+    svc, expo, now = _primed(settings)
+    v0 = svc.view("SPY")
+    assert "delta" not in svc.view("SPY", since=v0["version"] + 99)       # 版本不识别（如服务重启）→ 整图
+    assert "delta" not in svc.view("SPY", since=v0["version"], at="09:50")        # 回放永远整图
+    now[0] = OPEN + timedelta(minutes=31, seconds=6)
+    expo.put(31)
+    assert svc.tick("SPY")                                                # 新分钟整图重算 → base 前移
+    f = svc.view("SPY", since=v0["version"])
+    assert "delta" not in f and f["base"] > v0["version"] and f["now_idx"] == 31
+    again = svc.view("SPY", since=f["version"])
+    assert again["delta"] is True and again["pos"] == []                  # 无新实时列：只带标量
+    for bad in ({"lens": "x"}, {"granularity": 5}):
+        with pytest.raises(ValueError):
+            svc.view("SPY", since=1, **bad)
+
+
+def test_threaded_service_archives_to_disk_and_flushes_on_stop(settings):
+    now = [OPEN + timedelta(minutes=3, seconds=6)]
+    svc, expo = _svc(settings, now)
+    expo.put(3)
+    svc.start()
+    try:
+        for _ in range(100):
+            if svc.view("SPY")["status"] == "ok":
+                break
+            threading.Event().wait(0.1)
+        assert svc.view("SPY")["status"] == "ok"
+        assert svc.is_active("SPY") and svc.health()["tickers"]["SPY"]["active"] is True
+    finally:
+        svc.stop()
+    assert (svc.dir / "SPY" / D.isoformat() / "003.npz").is_file()        # stop() 把待写快照落完
+    assert not list((svc.dir / "SPY" / D.isoformat()).glob("*.tmp"))
+    again, _ = _svc(settings, now)
+    assert again.tick("SPY") is True and 3 in again._days["SPY"].books    # 能从落盘恢复
+
+
+def test_build_in_worker_does_not_stall_event_loop(settings, monkeypatch):
+    """整图重算在工作线程里跑、分块让出 GIL：同进程事件循环的最大延迟要小。"""
+    import sys
+    import time
+    orig = _chain
+    exps = EXPS + tuple(D + timedelta(days=k) for k in (14, 21, 28, 35, 49, 63))
+    monkeypatch.setattr(sys.modules[__name__], "_chain", lambda *a, **k: orig(*a, **{**k, "half": 120, "exps": exps}))
+    now = [OPEN + timedelta(minutes=2, seconds=6)]
+    svc, expo = _svc(settings, now)
+    expo.put(2)
+    svc.tick("SPY")                                              # 先定网格 / 首个 Book
+
+    async def run() -> tuple[float, float]:
+        lag = [0.0]
+        stop = asyncio.Event()
+
+        async def beat():
+            while not stop.is_set():
+                t0 = time.perf_counter()
+                await asyncio.sleep(0.005)
+                lag[0] = max(lag[0], time.perf_counter() - t0 - 0.005)
+
+        hb = asyncio.create_task(beat())
+        await asyncio.sleep(0.05)
+        now[0] = OPEN + timedelta(minutes=3, seconds=6)
+        expo.put(3)
+        t0 = time.perf_counter()
+        await asyncio.get_running_loop().run_in_executor(None, svc.tick, "SPY")
+        dur = time.perf_counter() - t0
+        stop.set()
+        await hb
+        return lag[0], dur
+
+    svc._wth = threading.current_thread()                        # 让 _yield_cancel 生效（工作线程模式）
+    lag, dur = asyncio.run(run())
+    print(f"build {dur * 1000:.0f} ms, loop_lag_max {lag * 1000:.0f} ms")
+    assert svc.view("SPY")["now_idx"] == 3
+    assert lag < 0.25

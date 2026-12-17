@@ -5,6 +5,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
+from app.engine.hgreeks import em_rails_1sd, resolve_walls, wall_probabilities
 from app.engine.rnd import distribution
 
 
@@ -15,6 +16,7 @@ class RndService:
         self.ready = {}
         self.pushed = 0
         self.errors = 0
+        self.walls_fn = None   # ticker -> {'strike_profile': [...]}，由 main 注入（与 /api/hgreeks 同一拆墙口径）
 
     def close(self):
         self.pool.shutdown(wait=True, cancel_futures=True)
@@ -34,7 +36,20 @@ class RndService:
                     'detail': view.get('detail') or '所选期限没有可用的远期或波动率样本', 'degraded_mode': True}
         sl = choices[0]
         result = distribution(sl, view.get('spot'), **params)
+        if result.get('status') == 'ok':
+            result['wall_prob'] = self._wall_prob(head.get('ticker'), sl, view.get('spot'), result)
         return {**head, **result, 'degraded_reason': sl.get('degraded_reason') or head.get('degraded_reason')}
+
+    def _wall_prob(self, ticker, sl, spot, result):
+        """拆墙优先（strike_profile）→ ±1SD EM 兜底 → 都无则 source=None（前端 —）。"""
+        try:
+            profile = (self.walls_fn(ticker) or {}).get('strike_profile') if self.walls_fn else None
+        except Exception:  # noqa: BLE001
+            profile = None
+        em = em_rails_1sd(spot, (sl.get('skew') or {}).get('atm_iv'), sl.get('tau'))
+        w = resolve_walls(spot, None, None, profile, em)
+        return {'source': w['source'], 'put_wall': w['put_wall'], 'call_wall': w['call_wall'], 'zero_gamma': w['zero_gamma'],
+                **wall_probabilities(result['K_grid'], result['rnd_cdf'], w)}
 
     async def query(self, ticker, at=None, **params):
         view = await asyncio.to_thread(self.vol.surface_view, ticker, at)

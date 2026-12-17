@@ -2,8 +2,8 @@
 import type { Settings } from './inputs';
 import { accumulate, frame, divergence, type Bar, type Peer, type Frame, type Clock } from './time';
 import { tick, keep, bodyHi, bodyLo } from './structures';
-export interface Link { a:number; b:number; p:number; q:number; high:boolean; name:string; rank:number; key?:string; extreme?:number }
-export interface Badge { i:number; p:number; dir:number; text:string; tip:string; score:number; kind:number; invalid:number }
+export interface Link { a:number; b:number; p:number; q:number; high:boolean; name:string; rank:number; key?:string; extreme?:number; tf?:number }
+export interface Badge { i:number; p:number; dir:number; text:string; tip:string; score:number; kind:number; invalid:number; dead?:boolean }
 export function clean(bars:Bar[],l:Link,tolerance:number,body=true) {
   const n=l.b-l.a;
   if(n<=1||n>3600)return false;
@@ -108,13 +108,28 @@ export class Sync {
     if(s.rrGateMode.endsWith('禁追锁') && tier(Math.floor(minute/15)*15+15) && !this.lock && current.high-current.low>=1.85*a15 && Math.abs(mv)>=1.6*a15&&(b.close-this.open)*mv>0){this.lock=Math.sign(mv);this.lockAt=i;}
   }
 }
-export function confluence(out:Badge[],s:Settings,dir:number,score:number,smt:boolean,zone:boolean,i:number,bars:Bar[]){
-  if(!s.showConfBadges || score<s.minConfScore)return;
+export interface ConfDims { sweep:boolean; smt:boolean; ssmt:boolean; sync:boolean; fvg:boolean; cisd:boolean }
+/** Pine 原文第 1811 行：六个维度各计 1 分。双指 / 四指 SMT 同属 SMT 一维，多个对照同时背离不加分。 */
+export const confScore=(d:ConfDims)=>[d.sweep,d.smt,d.ssmt,d.sync,d.fvg,d.cisd].filter(Boolean).length;
+/** Pine liveOpenTier==2：当前 15m 桶与 4H 桶同开（4H 以 18:00 为锚：18/22/02/06/10/14 点，与本地 H4 聚合一致），或 09:30–10:10。 */
+export const confSync=(minute:number,tf:number)=>tf<=15&&(minute+360)%240<15||minute>=570&&minute<=610;
+export function confluence(out:Badge[],s:Settings,dir:number,dims:ConfDims,i:number,bars:Bar[]){
+  const score=confScore(dims),{smt,fvg:zone}=dims;
+  // Pine 第 1812 行：Sweep、SMT 或 SSMT、CISD 三项必备
+  if(!s.showConfBadges||score<s.minConfScore||!dims.sweep||!(smt||dims.ssmt)||!dims.cisd)return;
   const up=dir>0, k=up?'low':'high'; let j=i;
   for(let a=i-1;a>=Math.max(0,i-4);a--)if((bars[j][k]-bars[a][k])*dir>0)j=a;
   const symbol=s.confSymIn.split(' ')[0],title=up?'多头共振':'空头共振';
-  const tip=`${title} (Sweep+${smt?'SMT':'SSMT'}+CISD${zone?'+FVG':''}) · ${score}维`;
-  const text=symbol+(s.confTxtMode==='仅大图标'?'':s.confTxtMode==='图标+简短提示'?title+(up?'▲':'▼'):tip);
+  const full=`${title}(Sweep+${smt?'SMT':'SSMT'}+CISD${zone?'+FVG':''})`;
+  const names=[['Sweep',dims.sweep],['SMT',smt],['SSMT',dims.ssmt],['4H同开/开盘窗',dims.sync],['FVG',zone],['CISD',dims.cisd]].filter(x=>x[1]).map(x=>x[0]).join(' · ');
+  const tip=`${symbol}${full} [${score}维] ${names}`;
+  const text=symbol+(s.confTxtMode==='仅大图标'?'':s.confTxtMode==='图标+简短提示'?title+(up?'▲':'▼'):full);
   const item={i:j,p:bars[j][k],text,tip,score,dir,kind:0,invalid:bars[j][k]};
-  const prev=out[out.length-1];if(prev&&prev.dir===dir&&j-prev.i<=40){if(score>=prev.score)Object.assign(prev,item);}else keep(out,item,20);
+  // 同向合并：找「同方向最近一条」，不能只看数组末尾——多空共振在同一批 K 线上交替入列时，末尾永远是对侧，同向标记就会每根柱子各追加一条
+  // （原版 Pine 只比较末尾，大幅跳空后连续几根都满足条件时会复现同一标记）。同向 40 根内只保留一条，维度更高（或相等取最新）者覆盖。
+  const prev=lastSameDir(out,dir);
+  if(prev&&!prev.dead&&Math.abs(j-prev.i)<=40){if(score>=prev.score)Object.assign(prev,item);}else keep(out,item,20);
+}
+export function lastSameDir(out:readonly Badge[],dir:number):Badge|undefined{
+  for(let k=out.length-1;k>=0;k--){const x=out[k];if(!x.kind&&x.dir===dir)return x;}
 }

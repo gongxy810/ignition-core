@@ -7,6 +7,11 @@ import { AIO_TYPE } from '../indicators/ictAio/plugin';
 import { TF_BUTTONS, toggleIndicator, resetView, setPriceStyle, setTimeframe, showFullSession, useChartState } from './chartControl';
 import { DASH, etNow, fmtPrice, fmtUsdM, gammaRegime, gexLookupFrom, impliedMove, levelItems, sessionPhase } from './format';
 import { HiroBar } from './HiroBar';
+import { TideControls } from './TideControls';
+import { TIDE_TYPE } from '../indicators/marketTide';
+import { LIQFLEX_TYPE, PULSE_TYPE } from '../indicators/microLayers';
+import { MicroControls } from './MicroControls';
+import { KEYLEVELS_TYPE } from '../indicators/keyLevels';
 import { ProviderSwitch } from './ProviderSwitch';
 import { StructureMenu } from './StructureMenu';
 import { resetSide } from './sideLayout';
@@ -43,6 +48,10 @@ export const TopBar: React.FC<Props> = ({ tickers, ticker, ws, wsStatus, panel, 
   const st = useChartState(ws);
   const [editAio,setEditAio] = useState<null | boolean>(null);
   const aioOn = st?.indicators.has(AIO_TYPE) ?? false;
+  const tideOn = st?.indicators.has(TIDE_TYPE) ?? false;
+  const pulseOn = st?.indicators.has(PULSE_TYPE) ?? false;
+  const liqOn = st?.indicators.has(LIQFLEX_TYPE) ?? false;
+  const klOn = st?.indicators.has(KEYLEVELS_TYPE) ?? false;
   const clock = useClock();
   const phase = sessionPhase(clock.minute, clock.weekend);
   const regime = gammaRegime(panel.levels);
@@ -100,6 +109,13 @@ export const TopBar: React.FC<Props> = ({ tickers, ticker, ws, wsStatus, panel, 
       {/* ---------- 第二行 ---------- */}
       <div className="tb-row">
         <HiroBar flow={panel.flow} />
+        <TideControls ws={ws} on={tideOn} ticker={ticker} />
+        <MicroControls ws={ws} pulseOn={pulseOn} liqOn={liqOn} ticker={ticker} />
+        <div className="seg">
+          <button type="button" className={`chip toggle ${klOn ? 'is-on' : ''}`} disabled={!ws} data-testid="keylevels-toggle" aria-pressed={klOn}
+            title="Key Levels & Zones：PDH/PDL/PDC · PMH/PML · ORH/ORL · HOD/LOD 及 ATR Zone（设置：图例里该指标的 ⚙）"
+            onClick={() => ws && toggleIndicator(ws, KEYLEVELS_TYPE)}>Key Levels</button>
+        </div>
         <div className="seg aio-controls">
           <button type="button" className={`chip toggle ${aioOn?'is-on':''}`} disabled={!ws} data-testid="ict-aio-toggle" aria-pressed={aioOn} onClick={()=>ws&&toggleIndicator(ws,AIO_TYPE)}>ICT-AIO</button>
           <button type="button" className="chip" disabled={!ws} data-testid="ict-aio-settings" onClick={()=>{ if(ws){ setEditAio(aioOn);toggleIndicator(ws,AIO_TYPE,true); } }}>⚙ 设置</button>

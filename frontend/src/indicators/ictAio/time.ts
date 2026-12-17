@@ -77,14 +77,14 @@ export const macros = [
   ['mac0850',530,550,'macGrpNy'],['mac0950',590,610,'macGrpNy'],['mac1050',650,670,'macGrpNy'],['mac1150',710,730,'macGrpNy'],['mac1310',790,820,'macGrpNy'],['mac1350',830,850,'macGrpNy'],['mac1515',915,945,'macGrpNy'],
 ] as const;
 export function macroAt(m:number,s:Settings) {
-  if(s.showMacroBoxes) for(const [key,a,b,group] of macros) if(s[group] && s[key] && (a>b?m>=a||m<b:m>=a&&m<b))return `Macro ${key.slice(3,5)}:${key.slice(5)}`;
+  for(const [key,a,b,group] of macros) if(s[group] && s[key] && (a>b?m>=a||m<b:m>=a&&m<b))return `Macro ${key.slice(3,5)}:${key.slice(5)}`;
   return '';
 }
 export function peerPlan(ticker:string,available:string[],s:Settings) {
   const nq=/NQ|QQQ|NAS/.test(ticker);
   const primary=nq?['ES1!','ES','SPX','SPY']:['NQ1!','NQ','QQQ'];
   const secondary=/YM|DJI|US30/.test(ticker)?['ES1!','ES','SPX','SPY']:['YM1!','YM'];
-  const tertiary=/RTY|IWM/.test(ticker)?['NQ1!','NQ','QQQ']:['RTY1!','RTY'];
+  const tertiary=/RTY|IWM/.test(ticker)?['NQ1!','NQ','QQQ']:['RTY1!','RTY','IWM'];
   const names:string[]=[], missing:string[]=[];
   const add=(custom:string, fallback:string[])=>{
     const c=custom.trim().toUpperCase().replace(/^[^:]*:/,'');

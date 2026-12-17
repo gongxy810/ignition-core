@@ -64,7 +64,7 @@ function native():NativeIndicator {
         const scene=data.scene;
         if(scene){
           const info=`对照 ${scene.peers.join(' / ')||'无同步数据'}${scene.missing.length?' · 降级：缺 '+scene.missing.join(' / '):''}`;
-          describe(info);ctx.pushData({scene,times});ctx.emit({title:'ICT-AIO v21.2',series:[]});ctx.setStatus('live');
+          describe(info);ctx.pushData({scene,times,key:marketKey(ticker,tfKey,session)});ctx.emit({title:'ICT-AIO v21.2',series:[]});ctx.setStatus('live');
           const latest=bars[bars.length-1].time;
           if(ctx.live&&previousTime&&latest>=previousTime)for(const e of scene.events){
             const key=e.time+e.text;

@@ -92,15 +92,67 @@ def test_snapshot_invalidated_on_engine_change(tmp_path):
     assert b.snap_stats["loaded"] == [] and b.snap_stats["replayed_rows"] == 50  # 口径变了 → 全量
 
 
-def test_snapshots_keep_only_today(tmp_path):
+def test_snapshots_keep_today_and_previous_day(tmp_path):
+    """当日 + 最近 1 个更早的日期目录保留（12-15 事故：收盘后第一次保存就把前一日快照清光），更早的清理。"""
     path, snap = tmp_path / "f.db", tmp_path / "cache"
-    (snap / "2000-01-01").mkdir(parents=True)
+    for d in ("2000-01-01", "2000-01-02", "2000-01-03"):
+        (snap / d).mkdir(parents=True)
     _insert(path, [_row(i) for i in range(5)])
     a, db = _svc(path, snap)
     a._replay(["SPY"])
     a.save_snapshots()
     db.close()
-    assert [p.name for p in snap.iterdir()] == [DAY]
+    assert sorted(p.name for p in snap.iterdir()) == ["2000-01-03", DAY]
+
+
+def test_previous_day_snapshot_is_never_loaded_today(tmp_path):
+    path, snap = tmp_path / "f.db", tmp_path / "cache"
+    _insert(path, [_row(i) for i in range(30)])
+    a, db = _svc(path, snap)
+    a._replay(["SPY"])
+    a.save_snapshots()
+    db.close()
+    prev = snap / "2000-01-03"
+    prev.mkdir()
+    (prev / "SPY.pkl").write_bytes((snap / DAY / "SPY.pkl").read_bytes())   # 内容是今天的、日期目录是旧的
+    b, db = _svc(path, snap)
+    b._replay(["SPY"])
+    db.close()
+    assert b.snap_stats["loaded"] == ["SPY"] and (prev / "SPY.pkl").is_file()   # 只读当日目录；旧目录原样保留
+
+
+def test_flow_live_write_failure_is_counted_and_alerts(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "f.db"
+    _insert(path, [_row(0)])
+    db = SqliteStore(path).start()
+    svc = OrderflowService(Hub(), db, tickers=["SPY"], r=0.04, q_of=lambda t: 0.0, persist=True)
+
+    def boom(con, rows):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(OrderflowService, "_write_flow", staticmethod(boom))
+    with caplog.at_level("ERROR", logger="app.services.orderflow_service"):
+        svc._process([_row(i + 10) for i in range(3)], persist=True)
+        svc._process([_row(i + 20) for i in range(2)], persist=True)
+        deadline = time.time() + 5
+        while svc.write_stats["batches_failed"] < 2 and time.time() < deadline:
+            time.sleep(0.02)
+    w = svc.write_stats
+    assert (w["batches_failed"], w["rows_failed"], w["consecutive_failures"], w["alerting"]) == (2, 5, 2, True)
+    assert "database is locked" in w["last_error"] and w["last_error_at"]
+    assert sum("flow_live 写库失败" in r.message for r in caplog.records) == 1   # 限频：30 s 内只报第一条
+    monkeypatch.undo()   # 恢复正常写 → 告警解除、计数保留
+    svc._process([_row(99)], persist=True)
+    deadline = time.time() + 5
+    while not svc.write_stats["batches_ok"] and time.time() < deadline:
+        time.sleep(0.02)
+    db.close()
+    assert (w["batches_ok"], w["alerting"], w["consecutive_failures"], w["rows_failed"]) == (1, False, 0, 5)
+
+
+def test_feed_health_exposes_write_stats():
+    import inspect
+    from app import main
+    assert '"write": a.flow.write_stats' in inspect.getsource(main)
 
 
 class _Klines:

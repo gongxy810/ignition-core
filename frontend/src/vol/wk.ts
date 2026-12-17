@@ -1,7 +1,7 @@
 /** 0DTE SKEW 工作台：布局预设与纯函数（无 React、无网络，便于单测）。 */
 import type { FlowPoint, LevelsResp, SignalsResp, TriggerRow } from '../panel/types';
 import { signalBadge } from '../panel/format';
-import type { Factor, MicroPoint, MicroView, RndView, Tenor } from './model';
+import type { Factor, MicroPoint, MicroView, RndView, Tenor, WallProb, WallSource } from './model';
 
 export type Preset = 'five' | 'tilt3' | 'focus' | 'classic';
 export const PRESETS: ReadonlyArray<readonly [Preset, string, string]> = [
@@ -217,4 +217,53 @@ export function badgeBasis(pw: number | null, cw: number | null, emLo: number | 
   if (pw != null && cw != null && cw - pw > eps) return { lo: pw, hi: cw, kind: 'wall', names: ['P(<PW)', 'P(墙内)', 'P(>CW)'] };
   if (emLo != null && emHi != null && emHi > emLo) return { lo: emLo, hi: emHi, kind: 'em', names: ['P(<EM−)', 'P(EM内)', 'P(>EM+)'] };
   return { lo: null, hi: null, kind: 'none', names: ['P(<PW)', 'P(墙内)', 'P(>CW)'] };
+}
+
+// ------------------------------------------------------------------ 拆墙优先 / EM 兜底（后端统一口径）
+export const WALL_SOURCE_LABEL: Record<'given' | 'strike_profile' | 'em_1sd' | 'levels' | 'none', string> = {
+  given: '上下墙：现有 Put/Call Wall',
+  strike_profile: '上下墙：strike_profile 防坍缩重拆（单执行价 GEX）',
+  em_1sd: '墙位无法分离 → 4.2 ±1SD EM 轨道',
+  levels: '上下墙：本地价位卡（后端未提供拆墙结果）',
+  none: '没有可用的墙位或 EM 轨道',
+};
+export interface ResolvedBasis extends BadgeBasis { source: keyof typeof WALL_SOURCE_LABEL; title: string }
+/**
+ * RND 概率徽章区间：优先采用后端 wall_prob（strike_profile 拆墙 → EM），旧后端缺字段时退回本地 badgeBasis。
+ * title = 悬停提示（所用壁 / 轨道来源 + 数值）。
+ */
+export function resolveBasis(wp: WallProb | null | undefined, pw: number | null, cw: number | null, emLo: number | null, emHi: number | null, spot: number | null): ResolvedBasis {
+  const names = (kind: BadgeBasis['kind']): BadgeBasis['names'] => (kind === 'em' ? ['P(<EM−)', 'P(EM内)', 'P(>EM+)'] : ['P(<PW)', 'P(墙内)', 'P(>CW)']);
+  const fmt = (x: number | null) => (x == null ? '—' : x.toFixed(0));
+  if (wp) {
+    const src: WallSource = wp.source;
+    if ((src === 'given' || src === 'strike_profile') && wp.put_wall != null && wp.call_wall != null) {
+      return { lo: wp.put_wall, hi: wp.call_wall, kind: 'wall', names: names('wall'), source: src, title: `${WALL_SOURCE_LABEL[src]} · PW ${fmt(wp.put_wall)} / CW ${fmt(wp.call_wall)}` };
+    }
+    if (src === 'em_1sd' && wp.put_wall != null && wp.call_wall != null) {
+      return { lo: wp.put_wall, hi: wp.call_wall, kind: 'em', names: names('em'), source: src, title: `${WALL_SOURCE_LABEL.em_1sd} · ${fmt(wp.put_wall)}–${fmt(wp.call_wall)}` };
+    }
+    return { lo: null, hi: null, kind: 'none', names: names('none'), source: 'none', title: WALL_SOURCE_LABEL.none };
+  }
+  const b = badgeBasis(pw, cw, emLo, emHi, spot);
+  const source = b.kind === 'wall' ? 'levels' : b.kind === 'em' ? 'em_1sd' : 'none';
+  return { ...b, source, title: `${WALL_SOURCE_LABEL[source]}${b.lo != null ? ` · ${fmt(b.lo)}–${fmt(b.hi)}` : ''}` };
+}
+/** 概率卡（RndPanel）用：P(<PW)/P(>CW)（EM 兜底时改名 EM−/EM+），缺失显示「—」。 */
+export function wallProbItems(wp: WallProb | null | undefined): Array<{ label: string; value: number | null; title: string }> {
+  const b = resolveBasis(wp, null, null, null, null, null);
+  const em = b.kind === 'em';
+  return [
+    { label: em ? 'P(<EM−)' : 'P(<PW)', value: wp?.p_below_pw ?? null, title: b.title },
+    { label: em ? 'P(>EM+)' : 'P(>CW)', value: wp?.p_above_cw ?? null, title: b.title },
+  ];
+}
+/** 基线 / 采样状态徽章：只出状态，不锁死象限展示。 */
+export interface StatusBadge { key: 'provisional' | 'low_freq'; text: string; title: string }
+export function statusBadges(info: { baseline?: { baseline_mode?: string | null; days?: number; need?: number } | null; low_freq_sampling?: boolean | null } | null | undefined): StatusBadge[] {
+  const out: StatusBadge[] = [];
+  const b = info?.baseline;
+  if (b?.baseline_mode === 'cold_start_1d') out.push({ key: 'provisional', text: '临时基线', title: `冷启动基线：本地仅 ${b.days ?? '?'} / ${b.need ?? 5} 个交易日，只出日级 RR25_z / IV_Rank（象限仍展示，仅供参考）` });
+  if (info?.low_freq_sampling === true) out.push({ key: 'low_freq', text: '低频采样', title: '链快照刷新较慢（>30s），Liq/Flex 已自适应放宽断档阈值，信号延迟 / 稀疏' });
+  return out;
 }

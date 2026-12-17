@@ -1,0 +1,301 @@
+"""Flow Pulse / Liq-Flex 微结构 / 高阶 Greeks 的只读服务层（并入 8765 单体，不起独立进程）。
+
+- Liq/Flex：挂在 chain.listeners，按链刷新节奏喂帧（引擎自适应 5s…低频采样）。
+- Flow Pulse：services/pulse_book.py 的「标的 × 交易日」账本，从 09:30 起按 30 秒网格因果补算；当日增量、历史日整日回放。
+- 高阶 Greeks：HTTP 请求时读 exposures 最近一帧的清洗后链，纯函数计算。
+全部只读，safety=OBSERVATION_ONLY；不触碰任何交易接口。
+"""
+from __future__ import annotations
+
+import asyncio
+import itertools
+import logging
+import queue
+import sqlite3
+import threading
+import time
+from collections import OrderedDict
+from datetime import date, datetime
+
+import numpy as np
+
+from app.engine import hgreeks as H
+from app.engine.call_split import baseline_mode, classify_call_rich
+from app.engine.clock import annual_minutes, is_trading_day, last_session_day, tau_years
+from app.engine.exposures import METRICS
+from app.engine.liq_flex import (LiqFlexEngine, chain_size_backed, evaluate_microstructure_resonance, frame_from_chain,
+                                 secs_to_close)
+from app.services.pulse_book import GexHistory, PulseBook
+from app.timeutil import ET
+
+log = logging.getLogger(__name__)
+PULSE_LOOKBACK_S = 12 * 60
+PULSE_RETRY_S = 15.0            # 失败后隔多久才重试；期间接口返回 error 与报错原文
+PULSE_WAIT_S = 2.0              # 请求最多等多久；没算完先返回进度，后台继续
+PULSE_BOOKS = 24                # 内存里最多保留的（标的 × 日）账本数
+INDEX_TICKERS = {"SPX", "SPXW", "NDX", "RUT", "VIX", "XSP"}
+_GEX_IDX = METRICS.index("gex_usd_1pct")
+
+
+def _atm_iv_of(rows, spot):
+    best = [(abs(r["strike"] - spot), r["iv"]) for r in rows if r.get("iv") and r["iv"] > 0]
+    return min(best)[1] if best else None
+
+
+class MicroService:
+    MIN_FEED_GAP_S = 4.0
+
+    def __init__(self, settings, hub, store, klines, expo, chain_svc=None, now_fn=None):
+        self.s, self.hub, self.store, self.klines, self.expo, self.chain = settings, hub, store, klines, expo, chain_svc
+        self.now_fn = now_fn or (lambda: datetime.now(ET))
+        self.engines: dict[str, LiqFlexEngine] = {}
+        self.books: OrderedDict[tuple[str, str], PulseBook] = OrderedDict()
+        self._out: dict[tuple[str, str], dict] = {}     # 最近一次完整结果
+        self._jobs: queue.PriorityQueue = queue.PriorityQueue()   # 当日优先于历史日
+        self._seq = itertools.count()
+        self._failed: dict[tuple[str, str], float] = {}
+        self._busy: dict[tuple[str, str], threading.Event] = {}
+        self._book_lock = threading.Lock()
+        self._workers = 0
+        self._chains: dict[str, tuple] = {}
+        self._last_feed: dict[str, float] = {}
+        self._lock = threading.Lock()
+        self.errors: dict[str, str] = {}
+        self.iv_hist_fn = None   # t -> [{ts, atm_0dte, atm_ref}]，由 main 注入 analytics._iv_hist（只读）
+
+    # ---------------- Liq / Flex ----------------
+    async def on_chain(self, ticker, chain, spot, lv, now) -> None:
+        self._chains[ticker] = (chain, spot, now)
+        if now.timestamp() - self._last_feed.get(ticker, 0.0) < self.MIN_FEED_GAP_S:
+            return
+        self._last_feed[ticker] = now.timestamp()
+        try:
+            await asyncio.to_thread(self._feed, ticker, chain, spot, now)
+        except Exception as e:  # noqa: BLE001 — 观察性模块，失败只记录不影响主链
+            self.errors[f"liqflex:{ticker}"] = f"{type(e).__name__}: {e}"
+
+    def _feed(self, t, chain, spot, now) -> None:
+        eng = self.engines.setdefault(t, LiqFlexEngine(t))
+        frame = frame_from_chain(chain, spot, now, ts=now.timestamp())
+        if frame["contracts"]:
+            with self._lock:
+                eng.feed(frame)
+
+    def micro_view(self, t: str) -> dict:
+        eng = self.engines.get(t)
+        got = self._chains.get(t)
+        guard = chain_size_backed(got[0], now=got[2], expiry=got[2].astimezone(ET).date()) if got else {
+            "size_backed": False, "reason": "尚无链快照"}
+        if eng is None:
+            return {"ticker": t, "status": "no_data", "safety": "仅观察 · 非建议", "source_guard": guard, "signals": []}
+        with self._lock:
+            snap = eng.snapshot()
+        snap.update(status="ok", source_guard=guard, silent_last_45s=secs_to_close(self.now_fn().timestamp()) < 45)
+        return snap
+
+    # ---------------- Flow Pulse ----------------
+    def _spot_at_fn(self, t: str, day: str, fallback: float | None):
+        bars = sorted(self.klines.bars(t, day) or [], key=lambda b: b["time"]) if self.klines else []
+        times = [b["time"] for b in bars]
+
+        def at(ts: float) -> float | None:
+            # K 线 time = 分钟末标注的美东挂钟秒（非真实 epoch）：先把 ts 换成 ET 挂钟秒；只取标注 <= ts 的收盘（因果）
+            if not bars:
+                return fallback
+            wall = ts + datetime.fromtimestamp(ts, ET).utcoffset().total_seconds()
+            i = int(np.searchsorted(times, wall, side="right")) - 1
+            return float(bars[i]["close"]) if i >= 0 else None      # 首根 K 线之前没有现货：不拿前收 / 现价顶替
+        return at
+
+    def pulse_view(self, t: str, day: str | None = None, *, wait_s: float = PULSE_WAIT_S) -> dict:
+        """day 缺省 = 最近交易日（盘中为今天，持续增量）；指定历史日 = 整日因果回放，结果只留内存。"""
+        now = self.now_fn()
+        cur = last_session_day(now)
+        day = day or cur
+        d = date.fromisoformat(day)                                # 非法日期 → ValueError，由接口层转 400
+        if not is_trading_day(d) or day > cur:
+            return {"ticker": t, "day": day, "status": "no_session", "replay": day != cur, "safety": "OBSERVATION_ONLY",
+                    "markers": [], "wing_events": [], "turns": [], "log": []}
+        if self.store is None:
+            return {"ticker": t, "day": day, "state": "unavailable", "status": "unavailable", "safety": "OBSERVATION_ONLY"}
+        key = (t, day)
+        with self._book_lock:
+            book = self.books.get(key)
+            if book is None:
+                r, q = (self.s.RATE_R, self.s.div_yield(t)) if self.s else (0.0, 0.0)
+                book = self.books[key] = PulseBook(t, day, max_dte=0 if t in INDEX_TICKERS else 1,
+                                                   gex=GexHistory(self.s.data_root if self.s else None, t, day, r, q))
+            self.books.move_to_end(key)
+            while len(self.books) > PULSE_BOOKS:
+                old, _ = self.books.popitem(last=False)
+                self._out.pop(old, None)
+            done = self._busy.get(key)
+            cooling = time.monotonic() - self._failed.get(key, float("-inf")) < PULSE_RETRY_S
+            if done is None and not cooling and not (book.final and key in self._out):
+                done = self._busy[key] = threading.Event()
+                self._jobs.put((day != cur, next(self._seq), key, book, done))
+                if self._workers < 2:                              # 两个守护线程：一个补算历史日时，实时标的不必排队
+                    self._workers += 1
+                    threading.Thread(target=self._pulse_loop, name=f"pulse-{self._workers}", daemon=True).start()
+        if done is not None:
+            done.wait(wait_s)
+        out, err = self._out.get(key), self.errors.get(f"pulse:{t}:{day}")
+        building = done is not None and not done.is_set()
+        if out is None:
+            return {"ticker": t, "day": day, "replay": day != cur, "status": "building" if building else "error",
+                    "progress": round(book.progress, 3), "stage": book.stage, "error": None if building else err or "计算未完成",
+                    "pulse": {"state": "WARMING", "reason": "building" if building else "error"}, "markers": [], "wing_events": [], "turns": [], "log": [],
+                    "safety": "OBSERVATION_ONLY"}
+        return {**out, "replay": day != cur, "stale": building or err is not None, "error": err}
+
+    def _pulse_loop(self) -> None:
+        while True:
+            _, _, key, book, done = self._jobs.get()
+            err = f"pulse:{key[0]}:{key[1]}"
+            try:
+                self._out[key] = self._pulse_step(book)
+                self.errors.pop(err, None)
+                self._failed.pop(key, None)
+            except BaseException as e:  # noqa: BLE001 — 线程不能死：失败原文交给接口与日志
+                self.errors[err] = f"{type(e).__name__}: {e}"
+                self._failed[key] = time.monotonic()
+                if not isinstance(e, sqlite3.Error):                # 读库失败可从断点续读；其它错误账本可能只写了一半，重建
+                    with self._book_lock:
+                        self.books.pop(key, None)
+                log.exception("Flow Pulse 计算失败 %s %s", *key)
+            finally:
+                with self._book_lock:
+                    self._busy.pop(key, None)
+                done.set()
+
+    def _pulse_step(self, book: PulseBook) -> dict:
+        t, day = book.t, book.day
+        now = self.now_fn().timestamp()
+        today = day == last_session_day(self.now_fn())
+        got = self._chains.get(t)
+        spot_at = self._spot_at_fn(t, day, float(got[1]) if got and today and got[1] else None)
+        first = book.done == 0
+        pause = 0.004 if first else 0.0                            # 首次补算时让出 GIL，不和行情推送抢
+        book.ingest(self.store, pause=pause)
+        book.load_gex()
+        eng = self.engines.get(t) if today else None
+
+        def micro(ts, direction):
+            r = evaluate_microstructure_resonance(eng, ts, direction)
+            return r if now - ts <= 120 else {**r, "flex_crowded": False}   # 拥挤度取自最新帧，补算旧格点时不可用
+        book.advance(now, spot_at, live_gex=(lambda: self._live_gex(t)) if today else None,
+                     micro_fn=micro if eng is not None else None, pause=pause)
+        gens = book.gens(book.done, spot_at)
+        out = {"ticker": t, "day": day, "status": "ok" if book.seen else "no_data", "pulse": book.last or {"state": "WARMING"},
+               "log": book.tracker.log, "markers": book.tracker.markers, "otm_wing": book.last_wing,
+               "bid_telemetry": (book.last or {}).get("bid_telemetry"),
+               "wing_events": sorted(book.wing.values(), key=lambda e: e["ts_ms"]), "turns": book.turns(),
+               "frames": len(gens), "step_s": 30, "state_counts": dict(book.states), "gex_missing_steps": book.no_gex,
+               "spot_series": "kline_1m" if self.klines else "constant", "safety": "OBSERVATION_ONLY"}
+        if t not in INDEX_TICKERS:
+            rows = [{"right": e["right"], "side": f"at_{e['side']}", "premium_usd": e["premium"]}
+                    for g in gens for e in g["events"] if e["side"]]
+            out["call_split"] = self._call_split(rows, gens, t, book.t0 + book.done * 10.0)
+        return out
+
+    def _live_gex(self, t: str) -> tuple[float, list[float]] | None:
+        """最新曝光帧的净 GEX 与 Top-3 节点（0DTE 优先、订单流口径优先）。"""
+        f = self.expo.latest_frame(t) if self.expo else None
+        scopes = (f or {}).get("scopes") or {}
+        sc = next((x for x in (scopes.get("0dte"), scopes.get("all")) if x and x.get("status") == "ok"), None)
+        if sc is None:
+            return None
+        data = sc["data"].get("orderflow") if sc["data"].get("orderflow") is not None else sc["data"].get("naive:oi")
+        if data is None:
+            return None
+        g = data[_GEX_IDX]
+        return float(g.sum()), [float(sc["strikes"][i]) for i in np.argsort(-np.abs(g))[:3]]
+
+    def _atm_iv_change(self, t: str, t0: float, t1: float) -> float | None:
+        """窗口 [t0,t1] 内本地 ATM IV 序列（analytics._iv_hist，优先 0DTE，否则近月/30d 参考）的末值-首值；不足两点 → None。"""
+        try:
+            hist = list(self.iv_hist_fn(t)) if self.iv_hist_fn else []
+        except Exception:  # noqa: BLE001
+            return None
+        pts = sorted(((p["ts"], p.get("atm_0dte") or p.get("atm_ref")) for p in hist if t0 <= p["ts"] <= t1), key=lambda x: x[0])
+        pts = [(a, b) for a, b in pts if b and b > 0]
+        if len(pts) < 2 or pts[-1][0] - pts[0][0] < 60:
+            return None
+        return float(pts[-1][1] - pts[0][1])
+
+    def _call_split(self, rows, gens, t, ts1) -> dict:
+        buy = tot = 0.0
+        for r in rows:
+            if r.get("right") == "C" and r.get("side") in ("at_ask", "at_bid"):
+                p = float(r.get("premium_usd") or 0)
+                tot += p
+                buy += p if r["side"] == "at_ask" else 0.0
+        share = buy / tot if tot > 0 else None
+        d_spot = (gens[-1]["spot"] - gens[0]["spot"]) if len(gens) >= 2 else None
+        d_iv = self._atm_iv_change(t, ts1 - PULSE_LOOKBACK_S, ts1)
+        out = classify_call_rich(call_active_buy_share=share, d_spot=d_spot, d_atm_iv=d_iv, call_rich=True)
+        out["iv_unavailable"] = d_iv is None   # 仅在标的确无 ATM IV 历史时降级，spot_iv_up 不伪造
+        out["inputs"] = {"call_active_buy_share": share, "d_spot": d_spot, "d_atm_iv": d_iv}
+        return out
+
+    def baseline_info(self, t: str, today: str) -> dict:
+        """本地 IV 历史天数（signal_iv 不含今天的不同交易日数）→ 基线模式；读不到 → 诚实标 unavailable，不锁死象限展示。"""
+        try:
+            n = int(self.store.query("SELECT COUNT(DISTINCT day) FROM signal_iv WHERE ticker=? AND day<?", (t, today))[0][0])
+        except Exception:  # noqa: BLE001
+            return {"baseline_mode": None, "status": "unavailable", "provisional_badge": False}
+        return {**baseline_mode(n), "status": "ok"}
+
+    def wall_inputs(self, t: str) -> dict:
+        """/api/vol/rnd 复用：最新曝光帧的单执行价 GEX 轮廓（与 hgreeks 同源）。"""
+        f = self.expo.latest_frame(t) if self.expo else None
+        sc = ((f or {}).get("scopes") or {}).get("all") or {}
+        if not f or sc.get("status") != "ok":
+            return {"strike_profile": []}
+        data = sc["data"].get("orderflow") if sc["data"].get("orderflow") is not None else sc["data"].get("naive:oi")
+        if data is None:
+            return {"strike_profile": []}
+        return {"strike_profile": [{"strike": float(k), "gex": float(g)} for k, g in zip(sc["strikes"], data[_GEX_IDX])]}
+
+    # ---------------- 高阶 Greeks ----------------
+    def hgreeks_view(self, t: str, *, delta_spot_pct_5m: float = 0.0, delta_iv_pts_5m: float = 0.0) -> dict:
+        now = self.now_fn()
+        f = self.expo.latest_frame(t) if self.expo else None
+        inputs = (f or {}).get("inputs") or {}
+        chain = inputs.get("clean")
+        if chain is None or not len(chain):
+            return {"ticker": t, "status": "no_data", "safety": H.SAFETY}
+        spot = float(f["spot"])
+        today = now.astimezone(ET).date()
+        exps = sorted(set(chain.expiry))
+        exp = today if today in exps else exps[0]
+        tau = tau_years(exp, now, annual_minutes(t))
+        r, q = float(f.get("r") or 0.0), float(f.get("q") or 0.0)
+        rows = []
+        for i in range(len(chain)):
+            if chain.expiry[i] != exp:
+                continue
+            b, a_ = float(chain.bid[i]), float(chain.ask[i])
+            rows.append({"right": "C" if chain.is_call[i] else "P", "strike": float(chain.strike[i]), "iv": float(chain.iv[i]),
+                         "bid": b, "ask": a_, "mid": (a_ + b) / 2 if np.isfinite(a_ + b) else None, "oi": float(chain.oi[i]),
+                         "volume": float(chain.volume[i])})
+        profile = []
+        sc = ((f.get("scopes") or {}).get("all") or {})
+        if sc.get("status") == "ok":
+            data = sc["data"].get("orderflow") if sc["data"].get("orderflow") is not None else sc["data"].get("naive:oi")
+            if data is not None:
+                profile = [{"strike": float(k), "gex": float(g)} for k, g in zip(sc["strikes"], data[_GEX_IDX])]
+        atm_iv = _atm_iv_of(rows, spot)
+        rnd = H.local_rnd(rows, spot, tau, strike_profile=profile, r=r, em_rails=H.em_rails_1sd(spot, atm_iv, tau))
+        rnd_slim = {k: v for k, v in rnd.items() if k != "grid"}
+        eng = self.engines.get(t)
+        return {"ticker": t, "status": "ok", "safety": H.SAFETY, "expiry": exp.isoformat(), "spot": spot, "tau_years": tau,
+                "baseline": self.baseline_info(t, today.isoformat()),
+                "low_freq_sampling": bool(eng.low_freq()) if eng is not None else False,
+                "three_factor": H.three_factor_demand(rows, spot, tau, delta_spot_pct_5m=delta_spot_pct_5m,
+                                                      delta_iv_pts_5m=delta_iv_pts_5m, r=r, q=q),
+                "smile": H.smile_diagnostics(rows, spot, tau, r=r, q=q),
+                "mid_butterfly": H.detect_mid_butterfly_violations(rows), "rnd": rnd_slim,
+                "speed_cliff": H.speed_cliff_strike(rows, spot, tau, r=r, q=q),
+                "zomma_flip": H.zomma_flip_shift(rows, spot, tau, r=r, q=q),
+                "scenarios": H.build_future_scenarios(rows, spot, tau, r=r, q=q, rnd=rnd, walls=rnd.get("walls"))}

@@ -1,4 +1,4 @@
-import { NEG, POS, POS_HI, POS_KNEE, ZERO, diverging, encodeTexture, type HeatFrame } from './model';
+import { NEG, POS, POS_HI, POS_KNEE, TRACE_GAMMA, TRACE_NEG, TRACE_POS, TRACE_STOPS, ZERO, encodeColumn, encodeTexture, paletteColor, type HeatFrame, type Palette } from './model';
 
 /**
  * 热力图 WebGL 渲染：每格一个纹素，着色器内映射发散色盘。
@@ -7,25 +7,38 @@ import { NEG, POS, POS_HI, POS_KNEE, ZERO, diverging, encodeTexture, type HeatFr
  */
 const VS = 'attribute vec2 p; varying vec2 uv; void main(){ uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }';
 const v3 = (c: readonly number[]) => `vec3(${c.map((x) => (x / 255).toFixed(6)).join(',')})`;
-const FS = `precision highp float; varying vec2 uv; uniform sampler2D t; uniform vec2 size; uniform float cover; uniform float smoothY;
-vec2 at(float r, float c){ vec4 s = texture2D(t, vec2((c + 0.5) / size.x, (r + 0.5) / size.y)); return vec2(s.r * 255.0 / 127.0 - 1.0, s.a); }
+const f1 = (x: number) => x.toFixed(4);
+/** 分段线性色标 → GLSL：u ∈ [0,1] 落在 TRACE_STOPS 的哪一段就在相邻两色之间 mix。 */
+const rampGlsl = (name: string, cs: readonly (readonly number[])[]) => {
+  const segs = TRACE_STOPS.slice(0, -1).map((s0, k) => {
+    const s1 = TRACE_STOPS[k + 1];
+    return `if (u < ${f1(s1)}) return mix(${v3(cs[k])}, ${v3(cs[k + 1])}, (u - ${f1(s0)}) / ${f1(s1 - s0)});`;
+  });
+  return `vec3 ${name}(float u){ ${segs.join(' ')} return ${v3(cs[cs.length - 1])}; }`;
+};
+// 纹理用 LINEAR / NEAREST（由 draw 设置）：R = 量化值，A = 该格有无数据（线性插值后 < 0.5 视为无数据）
+const FS = `precision highp float; varying vec2 uv; uniform sampler2D t; uniform vec2 size; uniform float cover; uniform float trace;
+${rampGlsl('rampPos', TRACE_POS)}
+${rampGlsl('rampNeg', TRACE_NEG)}
 void main(){
-  float c = floor(uv.x * cover);
-  if (c >= size.x) discard;
-  float r = uv.y * size.y - 0.5;
-  float r0 = clamp(floor(r), 0.0, size.y - 1.0), r1 = min(r0 + 1.0, size.y - 1.0);
-  vec2 a = at(floor(clamp(uv.y * size.y, 0.0, size.y - 0.001)), c);
-  if (a.y < 0.5) discard;
-  float v = a.x;
-  if (smoothY > 0.5) v = mix(at(r0, c).x, at(r1, c).x, clamp(r - r0, 0.0, 1.0));
-  v = clamp(v, -1.0, 1.0);
-  vec3 col = v < 0.0 ? mix(${v3(ZERO)}, ${v3(NEG)}, -v)
-    : v < ${POS_KNEE.toFixed(3)} ? mix(${v3(ZERO)}, ${v3(POS)}, v / ${POS_KNEE.toFixed(3)})
-    : mix(${v3(POS)}, ${v3(POS_HI)}, (v - ${POS_KNEE.toFixed(3)}) / ${(1 - POS_KNEE).toFixed(3)});
+  float px = uv.x * cover;
+  if (px >= size.x) discard;
+  vec4 s = texture2D(t, vec2(px / size.x, uv.y));
+  if (s.a < 0.5) discard;
+  float v = clamp(s.r * 255.0 / 127.0 - 1.0, -1.0, 1.0);
+  vec3 col;
+  if (trace > 0.5) {
+    float u = pow(abs(v), ${TRACE_GAMMA.toFixed(2)});
+    col = v < 0.0 ? rampNeg(u) : rampPos(u);
+  } else {
+    col = v < 0.0 ? mix(${v3(ZERO)}, ${v3(NEG)}, -v)
+      : v < ${POS_KNEE.toFixed(3)} ? mix(${v3(ZERO)}, ${v3(POS)}, v / ${POS_KNEE.toFixed(3)})
+      : mix(${v3(POS)}, ${v3(POS_HI)}, (v - ${POS_KNEE.toFixed(3)}) / ${(1 - POS_KNEE).toFixed(3)});
+  }
   gl_FragColor = vec4(col, 1.0);
 }`;
 
-export interface HeatRenderer { readonly kind: 'webgl' | '2d'; draw(f: HeatFrame | null, smooth: boolean, minutes: number): void; dispose(): void }
+export interface HeatRenderer { readonly kind: 'webgl' | '2d'; draw(f: HeatFrame | null, smooth: boolean, minutes: number, palette?: Palette): void; dispose(): void }
 
 function build(gl: WebGLRenderingContext): { prog: WebGLProgram; tex: WebGLTexture; buf: WebGLBuffer } | null {
   const sh = (type: number, src: string) => {
@@ -48,9 +61,11 @@ export function createHeatRenderer(canvas: HTMLCanvasElement): HeatRenderer {
   const gl = (() => { try { return canvas.getContext('webgl', { alpha: true, antialias: false, premultipliedAlpha: true, preserveDrawingBuffer: true }); } catch { return null; } })();
   let res = gl ? build(gl) : null;
   if (gl && res) {
-    let last: [HeatFrame | null, boolean, number] = [null, false, 391];
-    const draw = (f: HeatFrame | null, smooth: boolean, minutes: number) => {
-      last = [f, smooth, minutes];
+    let last: [HeatFrame | null, boolean, number, Palette] = [null, false, 391, 'trace'];
+    // 已上传到纹理的那份数据：同一份矩阵（C 数组同一引用、尺寸相同）只补传 rev 变化的列（texSubImage2D），否则整张重传
+    let up: { C: Float32Array; n: number; nc: number; rev: Uint32Array } | null = null;
+    const draw = (f: HeatFrame | null, smooth: boolean, minutes: number, palette: Palette = 'trace') => {
+      last = [f, smooth, minutes, palette];
       if (gl.isContextLost() || !res) return;
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
@@ -58,18 +73,29 @@ export function createHeatRenderer(canvas: HTMLCanvasElement): HeatRenderer {
       gl.useProgram(res.prog);
       gl.bindTexture(gl.TEXTURE_2D, res.tex);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, f.nc, f.n, 0, gl.RGBA, gl.UNSIGNED_BYTE, encodeTexture(f));
-      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+      if (up && up.C === f.C && up.n === f.n && up.nc === f.nc) {
+        for (let c = 0; c < f.nc; c++) {
+          if (up.rev[c] === f.rev[c]) continue;
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, c, 0, 1, f.n, gl.RGBA, gl.UNSIGNED_BYTE, encodeColumn(f, c));
+          up.rev[c] = f.rev[c];
+        }
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, f.nc, f.n, 0, gl.RGBA, gl.UNSIGNED_BYTE, encodeTexture(f));
+        up = { C: f.C, n: f.n, nc: f.nc, rev: f.rev.slice() };
+      }
+      // 连续场：LINEAR（时间 / 价格两个方向平滑，消除竖向条纹）；离散行权价块：NEAREST（不插值）
+      const filter = smooth ? gl.LINEAR : gl.NEAREST;
+      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
       const u = (n: string) => gl.getUniformLocation(res!.prog, n);
       gl.uniform1i(u('t'), 0); gl.uniform2f(u('size'), f.nc, f.n);
-      gl.uniform1f(u('cover'), minutes / f.colW); gl.uniform1f(u('smoothY'), smooth ? 1 : 0);
+      gl.uniform1f(u('cover'), minutes / f.colW); gl.uniform1f(u('trace'), palette === 'trace' ? 1 : 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, res.buf);
       const p = gl.getAttribLocation(res.prog, 'p');
       gl.enableVertexAttribArray(p); gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     };
     const lost = (e: Event) => e.preventDefault();
-    const restored = () => { res = build(gl); draw(...last); };
+    const restored = () => { res = build(gl); up = null; draw(...last); };
     canvas.addEventListener('webglcontextlost', lost);
     canvas.addEventListener('webglcontextrestored', restored);
     return {
@@ -81,19 +107,28 @@ export function createHeatRenderer(canvas: HTMLCanvasElement): HeatRenderer {
     };
   }
   const ctx = gl ? null : canvas.getContext('2d');
+  let seen: { C: Float32Array; n: number; nc: number; rev: Uint32Array; w: number; h: number; minutes: number; palette: Palette } | null = null;
   return {
     kind: '2d', dispose: () => undefined,
-    draw: (f, _smooth, minutes) => {
+    draw: (f, _smooth, minutes, palette = 'trace') => {
       if (!ctx) return;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (!f) return;
+      if (!f) { ctx.clearRect(0, 0, canvas.width, canvas.height); seen = null; return; }
       const w = (canvas.width * f.colW) / minutes; const h = canvas.height / f.n;
-      for (let r = 0; r < f.n; r++) for (let c = 0; c < f.nc; c++) {
-        const v = f.C[r * f.nc + c];
-        if (!Number.isFinite(v)) continue;
-        ctx.fillStyle = `rgb(${diverging(v).join(',')})`;
-        ctx.fillRect(Math.floor(c * w), Math.floor(canvas.height - (r + 1) * h), Math.ceil(w), Math.ceil(h));
+      // 同一份矩阵、画布尺寸未变：只清除并重画 rev 变化的列
+      const same = seen && seen.C === f.C && seen.n === f.n && seen.nc === f.nc && seen.w === canvas.width && seen.h === canvas.height && seen.minutes === minutes && seen.palette === palette;
+      const cols: number[] = [];
+      for (let c = 0; c < f.nc; c++) if (!same || seen!.rev[c] !== f.rev[c]) cols.push(c);
+      if (!same) ctx.clearRect(0, 0, canvas.width, canvas.height);
+      for (const c of cols) {
+        if (same) ctx.clearRect(Math.floor(c * w), 0, Math.ceil(w), canvas.height);
+        for (let r = 0; r < f.n; r++) {
+          const v = f.C[r * f.nc + c];
+          if (!Number.isFinite(v)) continue;
+          ctx.fillStyle = `rgb(${paletteColor(v, palette).join(',')})`;
+          ctx.fillRect(Math.floor(c * w), Math.floor(canvas.height - (r + 1) * h), Math.ceil(w), Math.ceil(h));
+        }
       }
+      seen = { C: f.C, n: f.n, nc: f.nc, rev: f.rev.slice(), w: canvas.width, h: canvas.height, minutes, palette };
     },
   };
 }

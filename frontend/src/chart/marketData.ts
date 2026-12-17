@@ -12,7 +12,7 @@ import { api } from '../services/api';
  * - 时段：regular 只留 09:30–16:00 的 K 线；extended 全部。
  */
 
-export const HISTORY_DAYS = 5;
+export const HISTORY_DAYS = 10;   // 日线 / 4h 需要更长的 1m 历史；Key Levels 的前一交易日也依赖
 const LIVE_PROTECT_S = 120;
 const RTH_OPEN = 9 * 3600 + 30 * 60;
 const RTH_CLOSE = 16 * 3600;

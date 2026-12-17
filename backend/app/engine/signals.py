@@ -191,11 +191,17 @@ def detect_hiro_wall_divergence(high_pivots: list[Pivot], low_pivots: list[Pivot
 
 
 # ---------------- 5.3 ----------------
-def pin_score(r_top3_oi: float, spot: float, k_pin: float, em_1sd: float, min_of_day: int) -> dict:
-    """图 302 前三项（第 4 项原图截断，沿用旧决定：最高 80 分）。"""
+def pin_score(r_top3_oi: float, spot: float, k_pin: float, em_1sd: float, min_of_day: int,
+              gex_pctl: float | None = None) -> dict:
+    """规格 5.3：0.30·clip((R_top3−0.15)/0.35·100) + 0.25·100·exp(−2((S−K)/EM)²) + 0.25·100·(m/390)^1.5
+    + 0.20·100·P30d(GEX+(K_pin))。gex_pctl ∈ [0,1] = K_pin 处正 GEX 在近 30 日分布中的分位；
+    缺失（历史未积累）时第 4 项为 None，沿用旧口径最高 80 分并标 formula_incomplete。"""
     t1 = 0.30 * float(np.clip((r_top3_oi - 0.15) / 0.35 * 100.0, 0.0, 100.0))
     t2 = 0.25 * 100.0 * float(np.exp(-2.0 * (abs(spot - k_pin) / em_1sd) ** 2)) if em_1sd > 0 else 0.0
     t3 = 0.25 * 100.0 * (min_of_day / 390.0) ** 1.5
+    if gex_pctl is not None and np.isfinite(gex_pctl):
+        t4 = 0.20 * 100.0 * float(np.clip(gex_pctl, 0.0, 1.0))
+        return {"score": t1 + t2 + t3 + t4, "terms": [t1, t2, t3, t4], "max": 100.0, "formula_incomplete": False}
     return {"score": t1 + t2 + t3, "terms": [t1, t2, t3, None], "max": 80.0, "formula_incomplete": True}
 
 
@@ -333,7 +339,8 @@ def detect_whale_opening_sweep(c, z_prem, min_of_day):
                                cluster_id=c.get("cluster_id"), premium_usd=c["premium"], size=c["total_size"],
                                oi_t1=c["oi_t1"], size_vs_existing_oi=round(c["total_size"] / max(existing, 1), 2),
                                exch_count=c["exch_count"], richness=c["richness"], tod_z=round(z_prem["z"], 2),
-                               oi_status="PENDING"))
+                               oi_status="PENDING", proxy_mode=bool(c.get("proxy_mode", False)),
+                               venue_verified=bool(c.get("venue_verified", not c.get("proxy_mode", False)))))
     return _res("ok")
 
 

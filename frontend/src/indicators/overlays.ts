@@ -21,6 +21,8 @@ import { timeToLogical } from './indicators';
  * 数据都来自 panel/panelStore；store 变化时重推。
  */
 
+/** 被 Flow Pulse 取代、主图不再绘制的旧流向事件。 */
+export const isLegacyFlowSignal = (s: string) => s.startsWith('FLOW_TURN_') || s.startsWith('FLOW_EXTREME_');
 export const LEVELS_TYPE = 'ignition_levels';
 export const EVENTS_TYPE = 'ignition_events';
 export const FLOW_TYPE = 'ignition_flow';
@@ -267,7 +269,8 @@ const TONE_COLOR = { up: workstation.color.upHi, down: workstation.color.downHi,
 
 const buildEvents = (ctx: NativeIndicatorContext) => {
   const sig = panelStore.get(tickerOf(ctx.symbol)).signals;
-  const ev = dedupeEvents(sig?.events ?? []);
+  // 旧「▲流向拐头 / ★流向异动」（FLOW_TURN_* / FLOW_EXTREME_*）已由 Flow Pulse 层取代，主图不再绘制（侧栏 / 流水仍保留）
+  const ev = dedupeEvents((sig?.events ?? []).filter((e) => !isLegacyFlowSignal(e.signal)));
   const tags = ev.map((e) => ({ timeMs: e.ts * 1000, badge: signalBadge(e.signal, e.payload) }));
   ctx.pushData({ tags } satisfies EventsPayload);
   ctx.emit({ title: tags.length ? `信号徽章 ${tags.length}${signalDay(sig) ? ` · ${signalDay(sig)!.slice(5)}` : ''}` : `信号徽章 · ${noSignalText(sig)}` });

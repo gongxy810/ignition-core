@@ -11,7 +11,11 @@ export interface RndView {
   K_grid: number[]; rnd_pdf: number[]; rnd_cdf: number[]; benchmark: number[];
   moments: { mean: number; variance: number; sigma: number; skew: number; ex_kurt: number };
   tails: { left: number; right: number; left_k: number; right_k: number; p_left: number | null; p_right: number | null; p_left_10: number | null };
+  /** 后端统一拆墙口径（与 /api/hgreeks 同源）：strike_profile 重拆优先 → 4.2 ±1SD EM 兜底 → null（显示「—」）。 */
+  wall_prob?: WallProb;
 }
+export type WallSource = 'given' | 'strike_profile' | 'em_1sd' | null;
+export interface WallProb { source: WallSource; put_wall: number | null; call_wall: number | null; zero_gamma?: number | null; p_below_pw: number | null; p_above_cw: number | null }
 interface ReplayInfo { pending_surface?: boolean; replay?: { day: string; asof: string } | null; degraded_mode?: boolean; degraded_reason?: string }
 export interface Slice extends ReplayInfo {
   observations?: Array<{ strike: number; iv: number }>; method?: string[];
