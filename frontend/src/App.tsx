@@ -14,7 +14,8 @@ import { TickerPicker, isPickerShortcut } from './panel/TickerPicker';
 import { GexByStrike, IvSkew, SignalRadar, StrikeLadder } from './panel/SidePanels';
 import { EmCard } from './panel/EmCard';
 import { FeedPlaybook } from './panel/FeedPlaybook';
-import { AmbushGrid } from './scanner/AmbushGrid';
+import { AmbushPage } from './scanner/AmbushPage';
+import { PremarketDesk } from './scanner/premarket/PremarketDesk';
 import { UoaView } from './uoa/UoaView';
 import { FlowView } from './flow/FlowView';
 import { VolView } from './vol/VolView';
@@ -115,6 +116,8 @@ export const App: React.FC = () => {
   const showCol1 = layout !== 'chart';
   const showCol2 = layout === 'wide' || (layout === 'standard' && wide);
   const onSymbol = (t: string) => { choose(t); setView('chart'); };
+  const [pmFocus, setPmFocus] = useState<string | null>(null);  // 盘前结构台点标的 → 埋伏页打开详情
+  const clearFocus = useCallback(() => setPmFocus(null), []);
   const sideRender = {
     ladder: () => <StrikeLadder ticker={ticker} />,
     skew: () => <IvSkew ticker={ticker} />,
@@ -158,7 +161,8 @@ export const App: React.FC = () => {
           {ready ? <VolView ticker={ticker} replayDay={replayDay} /> : <div className="banner">{error ? `后端未连接（${error}），5 秒后重试…` : '加载标的…'}</div>}
         </div>)}
       {view === 'uoa' && <UoaView />}
-      {view === 'ambush' && <AmbushGrid onSymbol={onSymbol} />}
+      {view === 'ambush' && <AmbushPage onSymbol={onSymbol} focus={pmFocus} onFocusDone={clearFocus} />}
+      {view === 'desk' && <PremarketDesk onOpen={(s) => { setPmFocus(s); setView('ambush'); }} />}
     </div>
   );
 };

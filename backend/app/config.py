@@ -101,6 +101,10 @@ class Settings(BaseSettings):
     SCANNER_GEX_INTERVAL_SEC: float = 900.0
     SCANNER_GEX_DAILY_QUOTA: int = 800
     SCANNER_CHAIN_TTL_SEC: float = 600.0   # 扫描池 Moomoo 5–14 DTE 链快照缓存（0 夜航社 units）
+    # 盘前 GEX 扫描（premarket_gex）：交易日 09:12 自动跑；Discord 推送默认关，须显式打开
+    PREMARKET_ENABLED: bool = True
+    PREMARKET_DISCORD_ENABLED: bool = False
+    DISCORD_PREMARKET_WEBHOOK_URL: str = Field(default="", repr=False)
     SCANNER_REFRESH_SEC: float = 120.0     # 卡片重算间隔（本地计算 + Moomoo 快照，0 夜航社 units）
 
     # ---- 采集健康（p1-feed-health：μ 默认值）----

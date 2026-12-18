@@ -17,7 +17,7 @@ export function sortCards(cards: AmbushCardData[], flt: Flt, sort: Sort): Ambush
   return [...f].sort((a, b) => key(b) - key(a));
 }
 
-export const AmbushGrid: React.FC<{ onSymbol: (s: string) => void }> = ({ onSymbol }) => {
+export const AmbushGrid: React.FC<{ onSymbol: (s: string) => void; lead?: React.ReactNode }> = ({ onSymbol, lead }) => {
   const kick = useLiveKick('scanner:ALL', 800);  // 后台每扫完 1 只经 /ws 推送 → 立即重取
   const q = usePollState(() => api.ambush(), [], 15_000, kick);  // 纯内存快照；15 s 兜底轮询
   const r = q.v;
@@ -28,6 +28,7 @@ export const AmbushGrid: React.FC<{ onSymbol: (s: string) => void }> = ({ onSymb
   return (
     <div className="ab-page" data-testid="ambush-grid">
       <div className="ab-bar">
+        {lead}
         <div className="seg">
           {([['all', '全部'], ['long', '▲ 做多'], ['short', '▼ 做空'], ['aplus', '仅看 A+']] as const).map(([k, l]) => (
             <button key={k} type="button" className={`chip sm ${flt === k ? 'is-active' : ''}`} onClick={() => setFlt(k)}>{l}</button>))}

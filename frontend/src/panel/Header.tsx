@@ -7,7 +7,7 @@ import { fmtPct } from './workbench';
  * 顶部第 1 层（32px）：视图切换 · 标题 · LIVE / 休市回放点 · MOC 开关 · 标的名（点开搜索）+ 现价 · 今日信号数 · 布局模式。
  * 原第 2 层 TICKERS 横向列表已移除，改为 TradingView 式搜索框（TickerPicker.tsx）。
  */
-export type ViewName = 'chart' | 'heatmap' | 'ambush' | 'uoa' | 'flow' | 'vol';
+export type ViewName = 'chart' | 'heatmap' | 'ambush' | 'desk' | 'uoa' | 'flow' | 'vol';
 export type LayoutMode = 'standard' | 'wide' | 'chart';
 export const LAYOUTS: Array<{ k: LayoutMode; l: string }> = [{ k: 'standard', l: '标准' }, { k: 'wide', l: '宽屏双右栏' }, { k: 'chart', l: '纯图' }];
 
@@ -32,6 +32,7 @@ export const HeaderBar: React.FC<HeaderProps> = ({ view, onView, layout, onLayou
         <button type="button" role="tab" data-testid="tab-flow" className={`chip ${view === 'flow' ? 'is-active' : ''}`} onClick={() => onView('flow')}>对冲流</button>
         <button type="button" role="tab" data-testid="tab-vol" className={`chip ${view === 'vol' ? 'is-active' : ''}`} onClick={() => onView('vol')}>波动率</button>
         <button type="button" role="tab" data-testid="tab-ambush" className={`chip ${view === 'ambush' ? 'is-active' : ''}`} onClick={() => onView('ambush')}>埋伏标尺</button>
+        <button type="button" role="tab" data-testid="tab-desk" className={`chip ${view === 'desk' ? 'is-active' : ''}`} onClick={() => onView('desk')}>盘前结构台</button>
         <button type="button" role="tab" data-testid="tab-uoa" className={`chip ${view === 'uoa' ? 'is-active' : ''}`} onClick={() => onView('uoa')}>异动扫描</button>
       </div>
       <div className="brand">IGNITION FLOW WORKSTATION</div>
@@ -42,7 +43,7 @@ export const HeaderBar: React.FC<HeaderProps> = ({ view, onView, layout, onLayou
         title={`MOC 尾盘失衡（无付费数据源时不编造）· 点击${mocOpen ? '收起' : '展开'} MOC 看板`}>
         MOC {mocOk ? fmtUsdM(moc?.imbalance_usd) : '· 无数据源'}</button>
       <span className="spacer" />
-      {view !== 'ambush' && view !== 'uoa' && <>
+      {view !== 'ambush' && view !== 'uoa' && view !== 'desk' && <>
         <span className="hdr-px mono"><button type="button" className="hdr-tk" data-testid="ticker-open" onClick={onPickTicker}
           title="搜索 / 切换标的（Ctrl+K 或 /）">{ticker} ▾</button> {fmtPrice(quote?.last)}
           <em className={quote?.change_pct == null ? 'dim' : quote.change_pct >= 0 ? 'up' : 'down'}> {fmtPct(quote?.change_pct, 2, true)}</em></span>

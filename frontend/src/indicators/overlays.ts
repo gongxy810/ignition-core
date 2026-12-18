@@ -1,3 +1,4 @@
+import { loadSync } from '../scanner/premarket/model';
 import { registerNativeIndicator, registerRendererLayer, stableSeriesId } from '@luxalgo/vela/plugin';
 import type { NativeIndicator, NativeIndicatorContext, RendererLayerArgs } from '@luxalgo/vela/plugin';
 import { etWallSecToUtcMs } from '../chart/ignitionProvider';
@@ -108,6 +109,8 @@ const buildLevels = (ctx: NativeIndicatorContext, inputs: Inputs = {}) => {
       key: x.key, price: x.value as number, color: x.color,
       text: x.gexUsd !== null ? `${x.key} ${fmtPrice(x.value)} · ${fmtUsdM(x.gexUsd)}` : `${x.key} ${fmtPrice(x.value)}`,
     }));
+  // 盘前计划「同步到主图画线」：当日写入本地的盘前价位（key 带「盘前」前缀，不与实时 FLIP 等混淆）
+  tags.push(...loadSync(tickerOf(ctx.symbol), new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' })));
   const flip = tags.find((t) => t.key === 'FLIP')?.price ?? null;
   const bs = p.exposures?.by_strike;
   const gexBars: GexBar[] = [];

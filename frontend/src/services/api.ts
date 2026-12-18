@@ -5,6 +5,7 @@ import type { FlowPanelResp } from '../flow/model';
 import type { KlinesResponse, TickerInfo } from '../chart/types';
 import type { EmResp, ExposuresResp, FeedHealthResp, FeedResp, FlowResp, LadderResp, LevelsResp, MocResp, ModelExposuresResp, QuoteItem, SignalsResp, StructureResp, SurfaceResp } from '../panel/types';
 import type { AmbushResp } from '../scanner/types';
+import type { PmResp } from '../scanner/premarket/types';
 import type { PressureResp } from '../heatmap/model';
 import type { MicroResp, PulseResp } from '../flow/microModel';
 import type { HgreeksResp } from '../vol/hgModel';
@@ -57,4 +58,15 @@ export const api = {
   hgreeks: (ticker: string, q: Record<string, string> = {}) => getJson<HgreeksResp>('/api/hgreeks', { ticker, ...q }),
   uoa: (q: Record<string, string> = {}) => getJson<UoaResp>('/api/scanner/uoa', q),
   ambush: () => getJson<AmbushResp>('/api/scanner/ambush'),
+  premarket: () => getJson<PmResp>('/api/premarket/latest'),
+  premarketTv: async (symbol = 'ALL') => {
+    const r = await fetch(`${BASE}/api/premarket/tv-config?${new URLSearchParams({ symbol })}`);
+    if (!r.ok) throw new ApiError(r.status, `tv-config → HTTP ${r.status}`);
+    return r.text();
+  },
+  premarketRun: async () => {
+    const r = await fetch(`${BASE}/api/premarket/run`, { method: 'POST' });
+    if (!r.ok) throw new ApiError(r.status, `premarket/run → HTTP ${r.status}`);
+    return (await r.json()) as { ok?: boolean; error?: string };
+  },
 };

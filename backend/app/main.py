@@ -53,6 +53,7 @@ from app.services.vol_surface_service import VolSurfaceService
 from app.services.vendor_heatmap import VendorHeatmap
 from app.engine.vol_surface import parse_events
 from app.scanner.service import ScannerService
+from premarket_gex.service import PremarketService
 from app.timeutil import ET
 from app.engine.clock import last_session_day
 from app.engine.flow_events import flow_events
@@ -289,6 +290,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         scanner = ScannerService(s, hub, nw, klines=klines, moomoo=moomoo, dealer=dealer, flow=flow,
                                  analytics=analytics, replay=replay, **(scanner_kwargs or {}))
         scanner.chain = chain
+        premarket = PremarketService(s, moomoo, klines)
         router = SourceRouter({"moomoo": moomoo.state, "nightwatch": nw.state,
                                "nightwatch_flow": streams.flow_state, "nightwatch_index": streams.index_state})
         flow_panel = FlowPanelService(s, hub, main_db, replay, flow, flow_universe)  # 规格 2.3 三层面板（0 units）
@@ -325,6 +327,8 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
                 analytics, s, lambda: _save_terminal(s, terminal, dealer, chain, analytics)), name="analytics"))
         if scanner_loop:
             tasks.append(asyncio.create_task(scanner.run(), name="scanner"))
+        if start_sources:
+            tasks.append(asyncio.create_task(premarket.run(), name="premarket-gex"))
         app.state.__dict__.update(settings=s, main_db=main_db, kdb=kdb, klines=klines, hub=hub, moomoo=moomoo,
                                   nightwatch=nw, router=router, lag=lag, started_at=time.time(), lease=lease,
                                   chain=chain, flow=flow, spx=spx, streams=streams, dealer=dealer,
@@ -332,7 +336,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
                                   backfill=backfill, terminal=terminal, exposures=expo, structure=structure,
                                   heatmap=heatmap, time_sales=time_sales, uoa=uoa,
                                   flow_panel=flow_panel, vol=vol, vendor_heatmap=vendor_heatmap, micro=micro,
-                                  watchdog=watchdog, session_health=session)
+                                  watchdog=watchdog, session_health=session, premarket=premarket)
         # SQLite reads and feed processing compete for the GIL on Windows.
         previous_interval = sys.getswitchinterval()
         sys.setswitchinterval(min(previous_interval, 0.001))
@@ -362,7 +366,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             await tstep("orderflow", flow.stop, timeout=None)
             if start_sources:
                 await tstep("session_health", session.tick)
-            for svc in (chain, gapfill, backfill, dealer, vendor_heatmap, scanner):
+            for svc in (chain, gapfill, backfill, dealer, vendor_heatmap, scanner, premarket):
                 await step(type(svc).__name__, svc.stop)
             await asyncio.gather(
                 tstep("providers", providers.stop), tstep("vol", vol.stop), tstep("flow_panel", flow_panel.stop),
@@ -738,6 +742,26 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         if sc.result() is None or sc.result().get("from_snapshot"):
             sc.kick()  # 后台算一轮（已在算则忽略）
         return await _offload(sc.snapshot)
+
+    @app.get("/api/premarket/latest")
+    async def premarket_latest():
+        """最近一次盘前扫描（叠加实时现价 → 卡片状态）。纯内存，不碰 OpenD。"""
+        return await _offload(st().premarket.snapshot)
+
+    @app.post("/api/premarket/run")
+    async def premarket_run():
+        """手动重跑一次（不推 Discord）。同一时刻只允许一次，撞锁返回 409。"""
+        r = await st().premarket.run_now()
+        if r.get("busy"):
+            raise HTTPException(409, "盘前扫描正在运行")
+        return r
+
+    @app.get("/api/premarket/tv-config")
+    async def premarket_tv_config(symbol: str = "ALL"):
+        text = st().premarket.tv_config(symbol)
+        if not text:
+            raise HTTPException(404, "还没有盘前扫描结果")
+        return Response(text, media_type="text/plain; charset=utf-8")
 
     @app.get("/api/vol-cone")
     async def vol_cone(ticker: str):

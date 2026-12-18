@@ -1,0 +1,17 @@
+{
+  "note": "盘前 GEX 扫描标的。kind=index|etf 取当日最近到期（0DTE），stock 取本周最后一个到期日（通常周五）。SPXW 用 SPY 盘前价 × 10 + 前收基差推算参考价。",
+  "symbols": [
+    {"symbol": "SPXW", "kind": "index"}, {"symbol": "SPY", "kind": "etf"}, {"symbol": "QQQ", "kind": "etf"},
+    {"symbol": "IWM", "kind": "etf"}, {"symbol": "NVDA", "kind": "stock"}, {"symbol": "TSLA", "kind": "stock"},
+    {"symbol": "AAPL", "kind": "stock"}, {"symbol": "AMZN", "kind": "stock"}, {"symbol": "MSFT", "kind": "stock"},
+    {"symbol": "META", "kind": "stock"}, {"symbol": "GOOGL", "kind": "stock"}, {"symbol": "GOOG", "kind": "stock"},
+    {"symbol": "AMD", "kind": "stock"}, {"symbol": "AVGO", "kind": "stock"}, {"symbol": "MU", "kind": "stock"},
+    {"symbol": "INTC", "kind": "stock"}, {"symbol": "NFLX", "kind": "stock"}, {"symbol": "ORCL", "kind": "stock"},
+    {"symbol": "PLTR", "kind": "stock"}, {"symbol": "MSTR", "kind": "stock"}, {"symbol": "COIN", "kind": "stock"},
+    {"symbol": "HOOD", "kind": "stock"}, {"symbol": "SMH", "kind": "etf"}, {"symbol": "SMCI", "kind": "stock"},
+    {"symbol": "CRWV", "kind": "stock"}, {"symbol": "NBIS", "kind": "stock"}, {"symbol": "IREN", "kind": "stock"},
+    {"symbol": "DELL", "kind": "stock"}, {"symbol": "HPE", "kind": "stock"}, {"symbol": "BABA", "kind": "stock"},
+    {"symbol": "WMT", "kind": "stock"}, {"symbol": "GME", "kind": "stock"}, {"symbol": "SNDK", "kind": "stock"},
+    {"symbol": "MRVL", "kind": "stock"}, {"symbol": "TLT", "kind": "etf"}
+  ]
+}
