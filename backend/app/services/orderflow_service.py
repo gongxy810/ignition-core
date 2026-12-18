@@ -7,18 +7,22 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
+import itertools
 import json
-import pickle
-import shutil
 import logging
+import pickle
 import queue
+import shutil
+import sqlite3
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
 from app.bus import Hub
+from app.db.flow_spill import FlowSpill
 from app.db.sqlite_store import SqliteStore
 from app.engine.orderflow import OrderflowEngine, print_from_nightwatch
 from app.timeutil import ET
@@ -46,12 +50,17 @@ def _engine_sig() -> str:
 
 SNAPSHOT_KEEP_PREV = 1      # 保留前 1 个交易日的引擎快照（只读备查，不会被当日启动载入：_load_snapshot 校验 day）
 WRITE_WARN_EVERY_S = 30.0   # flow_live 持续写失败时的日志限频
+REFILL_EVERY_S = 15.0       # 有待补录而没有新写入时，单独发起补录的间隔
+BOOT_REFILL_WAIT_S = 60.0   # 启动时等补录入库的上限
+SNAP_CHUNK = 5000           # 引擎快照每块的条数
+SNAP_YIELD_S = 0.001        # 块间让出 GIL
 GAP_ALERT_S = 180.0   # 盘中全标的 3 分钟没有任何成交 = 断流（WS 断线 / 进程停摆 / 重启空窗），不是「真实 0 净流」
 
 
 class OrderflowService:
     def __init__(self, hub: Hub, store: SqliteStore | None, *, tickers: list[str], r: float, q_of,
-                 delta_lookup=None, publish_s: float = 1.0, persist: bool = True, snapshot_dir: Path | None = None):
+                 delta_lookup=None, publish_s: float = 1.0, persist: bool = True, snapshot_dir: Path | None = None,
+                 spill_dir: Path | None = None):
         self.hub, self.store, self.tickers = hub, store, tickers
         self.engine = OrderflowEngine(r=r, q=0.0, delta_lookup=delta_lookup, spot_lookup=self._latest_spot)
         self.q_of = q_of
@@ -69,9 +78,14 @@ class OrderflowService:
         self.snap_stats = {"loaded": [], "saved_at": None, "replayed_rows": 0, "replay_s": None, "core_ready_s": None}
         self.core_ready = threading.Event()  # 核心标的当日回放完成（逐笔簿预热等它，避免两路同时抢 GIL）
         self.sink = None     # 规格 2.3 面板（FlowPanelService）：on_reset / on_seed / on_contrib，均为 O(1) 或一次性
-        # flow_live 写库健康：任何一批写失败都会让「引擎有、库没有」（12-15 事故）→ 计数 + 持续告警 + /api/feed-health 暴露
+        # flow_live 写库健康：锁竞争由 SqliteStore 退避重试；重试用尽的批次进补录文件，锁释放 / 重启后自动补回。
+        # rows_failed = 曾经写失败的行；rows_refilled = 其中已补回；rows_pending = 还在补录文件 / 内存；rows_lost = 真正丢失
         self.write_stats = {"batches_ok": 0, "batches_failed": 0, "rows_ok": 0, "rows_failed": 0, "consecutive_failures": 0,
+                            "rows_refilled": 0, "rows_pending": 0, "rows_rejected": 0, "rows_lost": 0, "last_refill_at": None,
                             "last_error": None, "last_error_at": None, "last_ok_at": None, "alerting": False}
+        self.spill = FlowSpill(Path(spill_dir) if spill_dir else store.path.parent / "flow_spill") if self.persist else None
+        self._refill_txn = 0               # 本事务已经做过补录（写线程内读写）
+        self._refill_at = 0.0              # 上次单独发起补录（没有新成交时靠它补）
         self._write_warn_at = 0.0
         self.gaps: list[dict] = []        # 实时流断档记录（含重启空窗）：{from, to, secs, kind}，供 /api/feed-health 与运维排查
         self._boot_last = None
@@ -151,39 +165,93 @@ class OrderflowService:
             self._submit_write(to_store)
 
     def _submit_write(self, rows: list[tuple]) -> None:
-        """入写队列并盯住结果：失败（磁盘 / 锁 / 队列已关闭）不再静默。"""
-        n = len(rows)
-        try:
-            fut = self.store.submit(lambda con: self._write_flow(con, rows))
-        except Exception as e:  # noqa: BLE001  （存储已关闭等）
-            self._on_write_done(n, e)
-            return
-        fut.add_done_callback(lambda f: self._on_write_done(n, f.exception()))
+        """flow_live 的唯一写入口：进 store 的单写线程队列。失败不丢批次（见 _on_write_failed）。rows 为空 = 只补录。"""
+        mark: list = [None]
 
-    def _on_write_done(self, n: int, err: BaseException | None) -> None:
-        """写线程里回调：只做计数与限频日志，O(1)。"""
+        def job(con):
+            mark[0] = None
+            txn = self.store.txn
+            try:
+                if self.spill.pending and self._refill_txn != txn:   # 先补旧批、再写新批：同一 aggregate_id 的修订顺序不乱
+                    self._refill_txn = txn
+                    mark[0] = self.spill.refill(lambda chunk: self._write_flow(con, chunk))
+                return self._write_flow(con, rows) if rows else 0
+            except BaseException:
+                if mark[0] is not None or self.spill.pending:
+                    self._refill_txn = 0   # 本任务的补录随 SAVEPOINT 一起回滚了，让同批下一个任务重做
+                raise
+
+        try:
+            fut = self.store.submit(job)
+        except Exception as e:  # noqa: BLE001  （存储已关闭等）
+            self._on_write_failed(rows, e)
+            return
+        fut.add_done_callback(lambda f: self._on_write_ok(len(rows), mark[0]) if f.exception() is None
+                              else self._on_write_failed(rows, f.exception()))
+
+    def _sync_spill(self) -> None:
+        w, sp = self.write_stats, self.spill
+        w.update(rows_pending=sp.pending, rows_rejected=sp.rejected, rows_lost=sp.lost,
+                 alerting=bool(sp.pending or w["consecutive_failures"]))
+
+    def _on_write_ok(self, n: int, mark) -> None:
+        """写线程回调（事务已提交）。"""
         w = self.write_stats
-        now = time.time()
-        if err is None:
+        w["last_ok_at"] = time.time()
+        if mark is not None:
+            got = self.spill.committed(mark)
+            w["rows_refilled"] += got
+            w["last_refill_at"] = w["last_ok_at"]
+            log.warning("flow_live 补录完成：%d 行已写回库，剩余 %d 行", got, self.spill.pending)
+        if n:
             w["batches_ok"] += 1
             w["rows_ok"] += n
-            w["last_ok_at"] = now
-            if w["consecutive_failures"]:
-                log.warning("flow_live 写库恢复（此前连续失败 %d 批，累计丢 %d 行；丢失的逐笔不会自动补回，见 /api/feed-health.orderflow.write）",
-                            w["consecutive_failures"], w["rows_failed"])
-            w["consecutive_failures"] = 0
-            w["alerting"] = False
-            return
-        w["batches_failed"] += 1
-        w["rows_failed"] += n
+        w["consecutive_failures"] = 0
+        self._sync_spill()
+
+    def _on_write_failed(self, rows: list[tuple], err: BaseException) -> None:
+        """写线程回调，严格先于下一批执行：行进补录文件（数据本身有问题的进 rejected.jsonl），限频告警。"""
+        w, n, now = self.write_stats, len(rows), time.time()
+        if rows:
+            bad_data = isinstance(err, (sqlite3.IntegrityError, sqlite3.ProgrammingError, sqlite3.DataError, sqlite3.InterfaceError))
+            if bad_data:
+                self.spill.reject(rows)
+            else:
+                self.spill.add(rows)
+            w["batches_failed"] += 1
+            w["rows_failed"] += n
         w["consecutive_failures"] += 1
         w["last_error"] = f"{type(err).__name__}: {err}"[:200]
         w["last_error_at"] = now
-        w["alerting"] = True
+        self._sync_spill()
         if now - self._write_warn_at >= WRITE_WARN_EVERY_S or w["consecutive_failures"] == 1:   # 首次立即报，之后每 30 s 一条汇总
             self._write_warn_at = now
-            log.error("flow_live 写库失败！本批 %d 行未入库（连续 %d 批，累计 %d 批 / %d 行）：%s —— 引擎内存仍在累计，但重启后这些成交会缺失",
-                      n, w["consecutive_failures"], w["batches_failed"], w["rows_failed"], w["last_error"])
+            log.error("flow_live 写库失败，本批 %d 行转入补录（待补 %d 行，连续 %d 批，累计 %d 批 / %d 行）：%s",
+                      n, w["rows_pending"], w["consecutive_failures"], w["batches_failed"], w["rows_failed"], w["last_error"])
+
+    def _refill_tick(self) -> None:
+        """没有新成交推动时（收盘后锁才释放），定期单独发起补录。"""
+        if self.persist and self.spill.pending and time.monotonic() - self._refill_at >= REFILL_EVERY_S:
+            self._refill_at = time.monotonic()
+            self._submit_write([])
+
+    def _boot_refill(self) -> list[tuple]:
+        """启动：先把上次留下的补录写回库，再回放。库仍写不进去时返回当日这些行，直接喂引擎。"""
+        if not self.persist or not self.spill.pending:
+            return []
+        n, ok0 = self.spill.pending, self.write_stats["rows_refilled"]
+        log.warning("发现上次未入库的 flow_live %d 行，启动补录", n)
+        self._refill_at = time.monotonic()
+        self._submit_write([])
+        deadline = time.monotonic() + BOOT_REFILL_WAIT_S
+        while time.monotonic() < deadline:
+            if self.write_stats["rows_refilled"] > ok0 or self.write_stats["consecutive_failures"]:
+                break
+            time.sleep(0.02)
+        if self.write_stats["rows_refilled"] > ok0:
+            return []
+        today = datetime.now(ET).date().isoformat()
+        return [r for chunk in self.spill.rows() for r in chunk if r[1] == today]
 
     def _note_live(self, ts) -> None:
         """实时成交到达：与上一笔（或启动回放的最后一笔）间隔过长且都在 RTH → 记为断档并告警。"""
@@ -218,16 +286,36 @@ class OrderflowService:
         """载入成功返回游标 rowid；口径签名 / 日期不符或损坏 → None（全量回放）。"""
         if self.snapshot_dir is None:
             return None
-        p = self._snap_path(day, t)
         try:
-            with p.open("rb") as f:
+            with self._snap_path(day, t).open("rb") as f:
                 d = pickle.load(f)
-            if d.get("sig") != _engine_sig() or d.get("day") != day or d.get("ticker") != t:
-                return None
-            self.engine.flows[t] = d["flow"]
+                if d.get("sig") != _engine_sig() or d.get("day") != day or d.get("ticker") != t:
+                    return None
+                flow = d["flow"]
+                for _ in range(int(d.get("chunks") or 0)):   # 0 / 缺省 = 旧格式，整块都在首帧里
+                    name, part = pickle.load(f)
+                    getattr(flow, name).update(part)
+                    time.sleep(0)
+            self.engine.flows[t] = flow
             return int(d["cursor"])
         except (OSError, pickle.UnpicklingError, EOFError, KeyError, TypeError, ValueError, AttributeError):
             return None
+
+    @staticmethod
+    def _dump_flow(f, head: dict, tf) -> None:
+        """分块写：整体 pickle 全天百万笔贡献要 1.8–2.1 s 且全程占着 GIL（事件循环随之停摆）；
+        按 SNAP_CHUNK 条一块，块间让出，单块约 10 ms。引擎只在本线程改，分块期间状态不会变。"""
+        big = ("contrib", "last_diff_price")
+        shell = copy.copy(tf)
+        for name in big:
+            setattr(shell, name, {})
+        chunks = sum(-(-len(getattr(tf, name)) // SNAP_CHUNK) for name in big)
+        pickle.dump({**head, "flow": shell, "chunks": chunks}, f, protocol=5)
+        for name in big:
+            it = iter(getattr(tf, name).items())
+            while part := list(itertools.islice(it, SNAP_CHUNK)):
+                f.write(pickle.dumps((name, dict(part)), protocol=5))
+                time.sleep(SNAP_YIELD_S)
 
     def save_snapshots(self) -> int:
         """工作线程里调用（引擎只在本线程改，状态一致）。游标 = 当前库内最大 rowid：rowid ≤ 游标的行
@@ -253,10 +341,10 @@ class OrderflowService:
             tf = self.engine.flows.get(t)
             if tf is None:
                 continue
-            blob = pickle.dumps({"sig": sig, "day": day, "ticker": t, "cursor": cur, "flow": tf}, protocol=5)
             tmp = self._snap_path(day, t).with_suffix(".tmp")
             try:
-                tmp.write_bytes(blob)
+                with tmp.open("wb") as f:
+                    self._dump_flow(f, {"sig": sig, "day": day, "ticker": t, "cursor": cur}, tf)
                 tmp.replace(self._snap_path(day, t))
                 n += 1
             except OSError as e:
@@ -319,6 +407,7 @@ class OrderflowService:
         不再 ORDER BY occurred_at —— 全天约 300 万行、1 KB/行要在 SQLite 临时排序 40–75 s，且一次性 fetchall ~3 GB）。
         核心标的（WARM_TICKERS）先算：有当日快照 → 载入后只补快照游标之后的增量；算完立即发布 HIRO，其余标的随后。
         每块之间让出 GIL，不卡事件循环。"""
+        leftover = self._boot_refill()
         day = datetime.now(ET).date().isoformat()
         core = [t for t in (core or []) if t in self.tickers]
         order = core + [t for t in self.tickers if t not in core]
@@ -353,6 +442,8 @@ class OrderflowService:
                 self.snap_stats["core_ready_s"] = round(time.monotonic() - t0, 2)
                 log.info("回放当日 flow：核心 %s 就绪（%d 行，%.1f s，快照 %s）", ",".join(core) or t, total,
                          time.monotonic() - t0, ",".join(self.snap_stats["loaded"]) or "无")
+        if leftover:   # 补录还没写进库：引擎先用上，入库由 _refill_tick 继续
+            self._process([json.loads(r[4]) for r in leftover], persist=False)
         self.snap_stats.update(replayed_rows=total, replay_s=round(time.monotonic() - t0, 2))
         if total:
             log.info("回放当日 flow 完成 %d 行（%.1f s）", total, time.monotonic() - t0)
@@ -417,6 +508,7 @@ class OrderflowService:
                     self._publish()
                     dirty = False
                 next_pub = max(next_pub + self.publish_s, time.monotonic() + 0.01)
+            self._refill_tick()
             if snap_dirty and time.monotonic() >= next_snap:
                 self._safe_save()
                 snap_dirty = False

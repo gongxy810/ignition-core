@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 // Liquidity Paradigm 为本地私有文件（.gitignore 忽略）；公开仓库没有它时本测试整体跳过。
-type Mod = typeof import('../indicators/liquidityParadigm');
+// 类型也不能 import 它：干净克隆里文件不存在，tsc 会报 TS2307。
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Mod = any;
 const mods = import.meta.glob<Mod>('../indicators/liquidityParadigm.ts', { eager: true });
 const m = Object.values(mods)[0];
 

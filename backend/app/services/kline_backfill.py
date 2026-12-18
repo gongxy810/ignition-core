@@ -117,6 +117,17 @@ class KlineBackfill:
         self._kick.set()
         return True
 
+    def force(self, tickers, day: str) -> None:
+        """重连 / 断流恢复后立即补洞：跳过冷却与退避（只清这几个标的当日的）。调用方自带限频。"""
+        for t in tickers:
+            if self.s.moomoo_code(t) is None:
+                continue
+            key = (self.providers.active_name, t, day)
+            self._next.pop(key, None)
+            self._fails.pop(key, None)
+            self._want[(t, day)] = None
+        self._kick.set()
+
     # ---------------- 拉取 + 写库（线程）----------------
     def _fill(self, name: str, t: str, day: str) -> int:
         p = self.providers.providers[name]

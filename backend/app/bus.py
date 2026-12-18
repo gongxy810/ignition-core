@@ -24,15 +24,28 @@ def _bar_not_older(prev: Any, msg: Any) -> bool:
 class Subscription:
     def __init__(self, hub: "Hub", patterns: set[str], max_events: int):
         self.hub = hub
-        self.patterns = set(patterns)
+        self._match: dict[str, bool] = {}  # topic → 是否匹配（主题数有限；改订阅时清空）
+        self.patterns = patterns
         self._latest: dict[tuple[str, str], Any] = {}
         self._events: deque = deque()
         self.max_events = max_events
         self.dropped = 0
         self._evt = asyncio.Event()
 
+    @property
+    def patterns(self) -> set[str]:
+        return self._patterns
+
+    @patterns.setter
+    def patterns(self, v) -> None:
+        self._patterns = set(v)
+        self._match.clear()
+
     def matches(self, topic: str) -> bool:
-        return any(fnmatch.fnmatchcase(topic, p) for p in self.patterns)
+        hit = self._match.get(topic)
+        if hit is None:
+            hit = self._match[topic] = any(fnmatch.fnmatchcase(topic, p) for p in self._patterns)
+        return hit
 
     def _offer(self, topic: str, key: str, msg: Any, lossless: bool) -> None:
         if lossless:
@@ -73,8 +86,12 @@ class Hub:
         self.max_events = max_events
         self.loop: asyncio.AbstractEventLoop | None = None
         self.published = 0
-        self._pending_bars = {}
-        self._bar_lock = threading.Lock()
+        # 跨线程发布的缓冲：一次事件循环回调清空一整批。逐条 call_soon_threadsafe 在高峰每秒数千条时，
+        # 每条都要写一次 self-pipe 并重抢 GIL，SDK 回调线程因此跟不上推送（12-17 积压 200 万条）
+        self._pend_state: dict[tuple, tuple] = {}
+        self._pend_events: deque = deque()
+        self._pend_lock = threading.Lock()
+        self._pend_scheduled = False
         self._last: dict[tuple[str, str], Any] = {}  # 最新状态缓存：新订阅者立即拿到快照
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -103,23 +120,37 @@ class Hub:
     def publish_threadsafe(self, topic: str, msg: Any, key: str = "", lossless: bool = False) -> None:
         if self.loop is None or self.loop.is_closed():
             return
-        if topic.startswith("bar:") and not lossless:
-            # Coalesce before the event loop queue, retaining the rollover.
-            with self._bar_lock:
-                schedule = not self._pending_bars
-                slot = (topic, key, msg["bar"]["time"] // 60 % 2)
-                self._pending_bars.pop(slot, None)
-                self._pending_bars[slot] = msg
-            if schedule:
-                self.loop.call_soon_threadsafe(self._flush_bars)
-            return
-        self.loop.call_soon_threadsafe(self.publish, topic, msg, key, lossless)
+        with self._pend_lock:
+            if lossless:
+                self._pend_events.append((topic, msg, key))
+            else:
+                # 状态类主题只留最新一条；bar 在分钟交界处两根都保留
+                slot = (topic, key, msg["bar"]["time"] // 60 % 2 if topic.startswith("bar:") else None)
+                self._pend_state.pop(slot, None)
+                self._pend_state[slot] = (topic, msg, key)
+            if self._pend_scheduled:
+                return
+            self._pend_scheduled = True
+        try:
+            self.loop.call_soon_threadsafe(self._flush_pending)
+        except RuntimeError:  # 关闭竞态：循环刚关
+            self._pend_scheduled = False
 
-    def _flush_bars(self):
-        with self._bar_lock:
-            pending, self._pending_bars = self._pending_bars, {}
-        for (topic, key, _), msg in pending.items():
+    FLUSH_MAX = 1000  # 单次回调最多派发的事件数，余下的排到下一轮，让出事件循环
+
+    def _flush_pending(self) -> None:
+        with self._pend_lock:
+            state, self._pend_state = self._pend_state, {}
+            n = min(len(self._pend_events), self.FLUSH_MAX)
+            events = [self._pend_events.popleft() for _ in range(n)]
+            more = bool(self._pend_events)
+            self._pend_scheduled = more
+        for topic, msg, key in events:
+            self.publish(topic, msg, key, True)
+        for topic, msg, key in state.values():
             self.publish(topic, msg, key)
+        if more:
+            self.loop.call_soon(self._flush_pending)
 
     def latest(self, topic: str, key: str = "") -> Any:
         return self._last.get((topic, key))

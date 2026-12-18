@@ -9,14 +9,20 @@ journal_size_limit=67108864、temp_store=MEMORY、mmap_size=0、page_size 默认
   `submit()` 永不阻塞；需要结果时 `await execute()` 拿到 asyncio Future，等待不占事件循环。
 - 写线程把队列里的任务按时间窗/条数合批，一个事务提交，持锁时间最短。
 - 读走独立的只读连接（每线程一个，`query_only`），通过 `asyncio.to_thread` 调用，WAL 下读不阻塞写。
+- 写遇到 BUSY / LOCKED：整批回滚后指数退避重试（顺序不变，后面的任务在内存队列里等），绝不因一次锁超时丢批次；
+  重试用尽才把异常交给调用方（flow_live 由 OrderflowService 落补录文件）。任务函数因此可能被执行多次，只应写库、不应有别的副作用。
+- checkpoint 永远让路：常态 PASSIVE（不拿写锁、不等读者）；WAL 超过紧急线且已基本追平时，才用 RESTART_BUSY_MS 的极短等待试一次
+  RESTART，拿不到立刻放弃、下一轮再试。
 - 绝不手动删除 -wal / -shm。
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import queue
+import random
 import re
 import sqlite3
 import threading
@@ -48,6 +54,26 @@ _PAGEABLE = re.compile(r"^\s*SELECT\s+(?P<cols>.+?)\s+FROM\s+(?P<tbl>\w+)\s+WHER
                        r"(?:\s+ORDER\s+BY\s+rowid\s*)?$", re.I | re.S)
 # -wal 超过此大小 → 紧急 checkpoint(RESTART)；2026-12-16 事故：WAL 被长读事务钉住涨到 33GB
 WAL_EMERGENCY_BYTES = 512 * 1024 * 1024
+RESTART_BUSY_MS = 50          # 紧急 checkpoint 等读者 / 写者的上限：期间会占写锁，必须远小于写线程的 busy_timeout
+RESTART_MAX_BACKLOG = 4000    # PASSIVE 之后仍未回写的帧数超过此值（约 16 MB）→ 读者还钉着，RESTART 没有意义
+EMERGENCY_RETRY_S = 10.0      # WAL 超线期间的重试间隔
+WAL_SAMPLE_S = 15.0           # WAL 大小采样（峰值统计）
+
+# 写重试：每次 BEGIN IMMEDIATE 自身还会等 busy_timeout；关闭过程中只多试 STOP_RETRIES 次，避免拖住退出
+LOCK_RETRIES = 10
+STOP_RETRIES = 2
+LOCK_BACKOFF_S, LOCK_BACKOFF_CAP_S = 0.05, 2.0
+
+
+def is_lock_error(e: BaseException | None) -> bool:
+    """SQLITE_BUSY / SQLITE_LOCKED（含扩展码）：锁竞争，重试即可。"""
+    if not isinstance(e, sqlite3.OperationalError):
+        return False
+    code = getattr(e, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    msg = str(e).lower()
+    return "is locked" in msg or "busy" in msg
 
 
 @dataclass
@@ -66,6 +92,13 @@ class WriterStats:
     last_checkpoint_at: float | None = None
     queue_high_water: int = 0
     last_error: str | None = None
+    lock_retries: int = 0            # 因锁重试的次数（每次退避 +1）
+    lock_retried_batches: int = 0    # 发生过重试的批次
+    lock_exhausted: int = 0          # 重试用尽仍失败的批次
+    last_lock_at: float | None = None
+    wal_peak_bytes: int = 0
+    ckpt_yields: int = 0             # 紧急 checkpoint 拿不到锁、主动让出的次数
+    ckpt_restarts: int = 0
 
 
 class SqliteStore:
@@ -87,6 +120,10 @@ class SqliteStore:
         self._ckpt: threading.Thread | None = None
         self._start_error: BaseException | None = None
         self.wal_emergency_bytes = WAL_EMERGENCY_BYTES
+        self.lock_retries = LOCK_RETRIES
+        self.lock_backoff_s = LOCK_BACKOFF_S
+        self.busy_timeout_ms = 5000
+        self.txn = 0  # 写事务序号（含重试）：任务函数据此判断自己是否处在同一个事务里
 
     # ---------------- 生命周期 ----------------
     def start(self) -> "SqliteStore":
@@ -135,6 +172,7 @@ class SqliteStore:
         con = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=5.0)
         for p in COMMON_PRAGMAS + WRITER_PRAGMAS:
             con.execute(p)
+        con.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
         return con
 
     def _writer_loop(self) -> None:
@@ -183,9 +221,10 @@ class SqliteStore:
             log.warning("%s TRUNCATE checkpoint 失败: %s", self.name, e)
         con.close()
 
-    def _run_batch(self, con: sqlite3.Connection, batch: list[_Job]) -> None:
-        """一个事务跑完一批；单个任务失败用 SAVEPOINT 回滚自身，不连累同批其他任务。"""
+    def _attempt(self, con: sqlite3.Connection, batch: list[_Job]) -> list[tuple[_Job, Any, BaseException | None]]:
+        """一个事务跑完一批；单个任务失败用 SAVEPOINT 回滚自身，不连累同批其他任务。锁错误 / 事务级错误直接抛出（整批回滚）。"""
         results: list[tuple[_Job, Any, BaseException | None]] = []
+        self.txn += 1
         try:
             con.execute("BEGIN IMMEDIATE")
             for job in batch:
@@ -195,16 +234,46 @@ class SqliteStore:
                     con.execute("RELEASE j")
                     results.append((job, r, None))
                 except BaseException as e:  # noqa: BLE001
+                    if is_lock_error(e) or not con.in_transaction:  # 后者：磁盘满等错误已让 SQLite 自行回滚整个事务
+                        raise
                     con.execute("ROLLBACK TO j")
                     con.execute("RELEASE j")
                     results.append((job, None, e))
             con.execute("COMMIT")
-        except BaseException as e:  # noqa: BLE001 — 整批失败（如磁盘错误）
-            try:
+            return results
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
                 con.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            results = [(j, None, e) for j in batch]
+            raise
+
+    def _run_batch(self, con: sqlite3.Connection, batch: list[_Job]) -> None:
+        attempt, delay, t0 = 0, self.lock_backoff_s, time.monotonic()
+        while True:
+            try:
+                results = self._attempt(con, batch)
+                if attempt:
+                    log.warning("%s 锁已释放：%d 个写任务第 %d 次重试成功（共等 %.1f s）", self.name, len(batch), attempt,
+                                time.monotonic() - t0)
+                break
+            except BaseException as e:  # noqa: BLE001
+                limit = min(self.lock_retries, STOP_RETRIES) if self._stop_evt.is_set() else self.lock_retries
+                if is_lock_error(e):
+                    self.stats.last_lock_at = time.time()
+                    if attempt < limit:
+                        if attempt == 0:
+                            self.stats.lock_retried_batches += 1
+                            log.warning("%s 写库遇锁（%s），保留 %d 个任务退避重试", self.name, e, len(batch))
+                        attempt += 1
+                        self.stats.lock_retries += 1
+                        self._stop_evt.wait(delay * random.uniform(0.75, 1.25))
+                        delay = min(LOCK_BACKOFF_CAP_S, delay * 2)
+                        continue
+                    self.stats.lock_exhausted += 1
+                results = [(j, None, e) for j in batch]
+                break
+        errs = [e for _, _, e in results if e is not None]
+        if errs:   # 整批失败时每个任务都带同一个异常：合并成一条
+            log.warning("%s 写任务失败 %d / %d 个: %s", self.name, len(errs), len(batch), errs[0])
         self.stats.batches += 1
         self.stats.max_batch = max(self.stats.max_batch, len(batch))
         for job, r, err in results:
@@ -212,8 +281,8 @@ class SqliteStore:
             if err is not None:
                 self.stats.errors += 1
                 self.stats.last_error = f"{type(err).__name__}: {err}"
-                log.warning("%s 写任务失败: %s", self.name, err)
             if job.fut is not None and not job.fut.done():
+                # 回调在本线程同步执行、严格先于下一批：补录文件依赖这一顺序
                 job.fut.set_exception(err) if err is not None else job.fut.set_result(r)
 
     # ---------------- checkpoint ----------------
@@ -223,27 +292,53 @@ class SqliteStore:
         except OSError:
             return 0
 
+    def _note_wal(self) -> int:
+        n = self.wal_bytes()
+        if n > self.stats.wal_peak_bytes:
+            self.stats.wal_peak_bytes = n
+        return n
+
     def checkpoint_passive(self) -> tuple | None:
-        """PASSIVE checkpoint；若 -wal 已超过紧急线（说明有读者钉住了 WAL），改用 RESTART（会等读者最多 busy_timeout，
-        同时让写线程下一次写入从头复用 WAL），仍失败只告警，下个周期再试。"""
-        con = sqlite3.connect(self.path, isolation_level=None, timeout=5.0)
+        """PASSIVE checkpoint：不拿写锁、不等读者。-wal 超过紧急线时再尝试一次极短等待的 RESTART（让写线程下次从头复用 WAL）；
+        有读者钉着 / 写者正忙就立刻让出，由 _checkpoint_loop 在 EMERGENCY_RETRY_S 后重试，绝不阻塞实时写入。"""
+        size = self._note_wal()
+        con = sqlite3.connect(self.path, isolation_level=None, timeout=RESTART_BUSY_MS / 1000)
         try:
-            con.execute("PRAGMA busy_timeout=5000")
-            mode = "RESTART" if self.wal_bytes() > self.wal_emergency_bytes else "PASSIVE"
-            r = con.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
-            if mode == "RESTART":
-                log.warning("%s -wal=%.0fMB 超过紧急线，已执行 RESTART checkpoint: %s", self.name, self.wal_bytes() / 1e6, tuple(r))
+            con.execute(f"PRAGMA busy_timeout={RESTART_BUSY_MS}")
+            r = tuple(con.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone())
+            if size > self.wal_emergency_bytes:
+                backlog = r[1] - r[2]
+                r2 = None
+                if not r[0] and backlog <= RESTART_MAX_BACKLOG:
+                    r2 = tuple(con.execute("PRAGMA wal_checkpoint(RESTART)").fetchone())
+                if r2 is not None and not r2[0]:
+                    r = r2
+                    self.stats.ckpt_restarts += 1
+                    log.warning("%s -wal=%.0fMB 超过紧急线，RESTART checkpoint 成功: %s", self.name, size / 1e6, r)
+                else:
+                    self.stats.ckpt_yields += 1
+                    log.warning("%s -wal=%.0fMB 超过紧急线，但有读者 / 写者占用（未回写 %d 帧），让出，%.0f s 后再试", self.name,
+                                size / 1e6, max(0, backlog), EMERGENCY_RETRY_S)
             self.stats.last_checkpoint, self.stats.last_checkpoint_at = r, time.time()
             return r
         finally:
             con.close()
 
     def _checkpoint_loop(self) -> None:
-        while not self._stop_evt.wait(self.checkpoint_interval_s):
+        due = time.monotonic() + self.checkpoint_interval_s
+        while not self._stop_evt.wait(max(0.01, min(WAL_SAMPLE_S, due - time.monotonic()))):
+            yields = self.stats.ckpt_yields
+            if self._note_wal() <= self.wal_emergency_bytes and time.monotonic() < due:
+                continue
             try:
                 self.checkpoint_passive()
             except sqlite3.Error as e:
-                log.warning("%s checkpoint 失败: %s", self.name, e)
+                log.warning("%s checkpoint 失败（下一轮再试）: %s", self.name, e)
+            # RESTART 成功后 -wal 文件要等写线程下一次提交才会截短，这里同样隔一会儿再看，不空转
+            over = self.stats.ckpt_yields != yields or self.wal_bytes() > self.wal_emergency_bytes
+            due = time.monotonic() + (min(EMERGENCY_RETRY_S, self.checkpoint_interval_s) if over else self.checkpoint_interval_s)
+            if over and self._stop_evt.wait(max(0.0, due - time.monotonic())):
+                return
 
     # ---------------- 读 ----------------
     def _reader(self) -> sqlite3.Connection:
@@ -299,6 +394,9 @@ class SqliteStore:
             "jobs_done": s.jobs_done, "batches": s.batches, "max_batch": s.max_batch, "errors": s.errors,
             "last_error": s.last_error, "last_checkpoint": list(s.last_checkpoint) if s.last_checkpoint else None,
             "last_checkpoint_at": s.last_checkpoint_at,
-            "wal_bytes": self.wal_bytes(),
+            "wal_bytes": self.wal_bytes(), "wal_peak_bytes": s.wal_peak_bytes,
+            "lock_retries": s.lock_retries, "lock_retried_batches": s.lock_retried_batches,
+            "lock_exhausted": s.lock_exhausted, "last_lock_at": s.last_lock_at,
+            "ckpt_yields": s.ckpt_yields, "ckpt_restarts": s.ckpt_restarts,
             "writer_alive": bool(self._writer and self._writer.is_alive()),
         }

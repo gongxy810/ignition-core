@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     CHART_PRICES_PATH: Path = Path("data/klines/chart-prices.sqlite")
     LAKE_DIR: Path = Path("data/lake")
     RAW_DIR: Path = Path("data/archive/raw")
+    LOG_DIR: Path = Path("logs")            # 后端滚动日志（python -m app 才写）
 
     # ---- 标的 ----
     TICKERS: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["SPX", "SPY", "QQQ"])

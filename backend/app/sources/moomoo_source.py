@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import time
+from time import monotonic
 import math
 import threading
 from datetime import datetime, timezone
@@ -28,6 +29,14 @@ from app.timeutil import ET, parse_time_key, wall
 log = logging.getLogger(__name__)
 
 D_BASE, D_CAP = 0.5, 15.0
+STALE_BAR_S = 90.0          # K 线推送的分钟末早于此 → 过期推送（回调积压所致），整条丢弃，交给历史接口补
+STALE_TICK_S = 90.0         # 逐笔 / 报价晚到超过此值 → 不再发布
+HEALTH_FAILS = 3            # 连续失败次数 + PUSH_QUIET_S 内没有任何推送，才认定连接已死
+HEALTH_FAILS_MAX = 8        # 一直有推送（可能只是在消化积压）但连续失败这么多次 → 仍重连
+PUSH_QUIET_S = 30.0
+BACKLOG_WARN = 20_000       # SDK 回调队列积压告警线
+BACKLOG_REBUILD = 100_000   # 积压到这个量级，排队的都是几分钟前的旧推送：重建连接清空，再补洞
+BACKLOG_REBUILD_GAP_S = 300.0
 
 
 def decorrelated_backoff(prev: float, rng: random.Random | None = None) -> float:
@@ -62,7 +71,17 @@ class MoomooSource:
         self.live_bars = {}
         self._bar_lock = threading.Lock()
         self._quote_ts = {}
-        self.counters = {"quote": 0, "kline": 0, "ticker": 0, "reconnects": 0, "tick_outliers": 0}
+        self.counters = {"quote": 0, "kline": 0, "ticker": 0, "reconnects": 0, "tick_outliers": 0, "stale_bars": 0,
+                         "stale_ticks": 0, "old_ctx_drops": 0, "health_fails": 0, "backlog": 0, "backlog_peak": 0}
+        self.reconnect_log: list[dict] = []        # 最近的重连：{at, reason}
+        self.on_connected: list = []               # callable(reconnect: bool)：订阅成功后在事件循环线程调用（补洞）
+        self.last_bar_at: dict[str, float] = {}    # 标的 → 最近一次「未过期」K 线推送到达（monotonic），供看门狗
+        self.last_push_at = 0.0
+        self._gen = 0                              # 连接代次：旧连接回调线程里残留的推送一律丢弃
+        self._connected_once = False
+        self._wake = asyncio.Event()
+        self._rebuild_reason = ""
+        self._rebuilt_at = -1e9
         self._pending_out: dict[str, tuple[float, float]] = {}   # 待确认的离群价：ticker → (价, ts)
         self.muted = False  # 当前数据源不是 Moomoo 时为 True：现价 / K 线推送不再写 quote/bar 话题（避免混源）
 
@@ -71,8 +90,25 @@ class MoomooSource:
     def sdk(self):
         if self._sdk is None:
             import moomoo  # 延迟导入：测试与无 OpenD 环境不触发 SDK 初始化
+            self._quiet_sdk_log()
             self._sdk = moomoo
         return self._sdk
+
+    @staticmethod
+    def _quiet_sdk_log() -> None:
+        """SDK 默认对每条推送写 2 行 DEBUG 日志（一天 700 万行 / 1 GB），直接拖垮回调线程；只留 WARNING。"""
+        try:
+            from moomoo.common.ft_logger import logger as sdk_log
+            sdk_log.file_level = logging.WARNING
+        except Exception as e:  # noqa: BLE001  SDK 内部结构变了也不影响行情
+            log.info("调低 SDK 日志级别失败：%s", e)
+
+    def backlog(self) -> int:
+        """SDK 回调队列里还没处理的推送数（取不到 → 0）。"""
+        try:
+            return int(self.ctx._callback_executor.queue.qsize())
+        except Exception:  # noqa: BLE001
+            return 0
 
     async def probe(self) -> bool:
         try:
@@ -88,6 +124,15 @@ class MoomooSource:
         ctx = factory(self.s.OPEND_HOST, self.s.OPEND_PORT)
         sdk = self.sdk
         src = self
+        self._gen += 1
+        gen = self._gen
+
+        def current() -> bool:
+            if gen != src._gen:
+                src.counters["old_ctx_drops"] += 1
+                return False
+            src.last_push_at = monotonic()
+            return True
 
         # SDK parse_rsp_pb already returns records. Avoid creating a pandas
         # DataFrame for every frame on the single OpenD dispatch thread.
@@ -98,21 +143,21 @@ class MoomooSource:
         class _K(sdk.CurKlineHandlerBase):
             def on_recv_rsp(self, rsp_pb):
                 ret, data = unpack(self, super(), rsp_pb)
-                if ret == sdk.RET_OK:
+                if ret == sdk.RET_OK and current():
                     src.on_kline_rows(_rows(data))
                 return ret, data
 
         class _Q(sdk.StockQuoteHandlerBase):
             def on_recv_rsp(self, rsp_pb):
                 ret, data = unpack(self, super(), rsp_pb)
-                if ret == sdk.RET_OK:
+                if ret == sdk.RET_OK and current():
                     src.on_quote_rows(_rows(data))
                 return ret, data
 
         class _T(sdk.TickerHandlerBase):
             def on_recv_rsp(self, rsp_pb):
                 ret, data = unpack(self, super(), rsp_pb)
-                if ret == sdk.RET_OK:
+                if ret == sdk.RET_OK and current():
                     src.on_ticker_rows(_rows(data))
                 return ret, data
 
@@ -141,6 +186,7 @@ class MoomooSource:
         delay = D_BASE
         while not self._stop.is_set():
             self.state.status = "connecting"
+            self._wake.clear()
             if not await self.probe():
                 self.state.status, self.state.detail = "unreachable", f"{self.s.OPEND_HOST}:{self.s.OPEND_PORT} 不可达"
                 delay = decorrelated_backoff(delay)
@@ -154,29 +200,95 @@ class MoomooSource:
                 await self._sleep(delay)
                 continue
             self.state.status, self.state.detail = "connected", f"订阅 {len(self.code_to_ticker)} 个标的（推送）"
+            log.info("OpenD 已连接，重新注册订阅 %d 个标的 × 3 类推送", len(self.code_to_ticker))
             delay = D_BASE
-            while not self._stop.is_set():
-                await self._sleep(self.health_interval_s)
-                if self._stop.is_set():
-                    break
-                try:
-                    ok = await asyncio.to_thread(self._health)
-                except Exception:  # noqa: BLE001
-                    ok = False
-                if not ok:
-                    self.state.status, self.state.detail = "error", "健康检查失败，重连"
-                    self.counters["reconnects"] += 1
-                    break
+            self._fire_connected()
+            reason = await self._watch()
+            if reason:
+                self.state.status, self.state.detail = "error", f"{reason}，重连"
+                self._note_reconnect(reason)
             await self._close_ctx()
 
-    async def _sleep(self, s: float) -> None:
+    def _fire_connected(self) -> None:
+        again, self._connected_once = self._connected_once, True
+        for cb in self.on_connected:
+            try:
+                cb(again)
+            except Exception as e:  # noqa: BLE001
+                log.warning("OpenD 连接监听器失败: %s", e)
+
+    def _note_reconnect(self, reason: str) -> None:
+        self.counters["reconnects"] += 1
+        self.reconnect_log = [*self.reconnect_log[-49:], {"at": time.time(), "reason": reason}]
+        log.warning("OpenD 重连 #%d：%s（回调积压 %d）", self.counters["reconnects"], reason, self.backlog())
+
+    def _conn_id(self):
         try:
-            await asyncio.wait_for(self._stop.wait(), s)
-        except asyncio.TimeoutError:
-            pass
+            return self.ctx.get_sync_conn_id()
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _watch(self) -> str:
+        """连接期间的健康检查；返回需要重连的原因（停止时返回空串）。
+        12-17 的 29 次断线全部是单次健康请求 12 s 超时后由本机主动关闭：请求与推送共用一个忙碌的进程，超时不等于连接已死。"""
+        fails, conn = 0, self._conn_id()
+        while not self._stop.is_set():
+            await self._sleep(self.health_interval_s)
+            if self._stop.is_set():
+                return ""
+            if self._wake.is_set():
+                self._wake.clear()
+                return self._rebuild_reason or "强制重新订阅"
+            if self.ctx is None:
+                return "OpenD 地址变更"
+            try:
+                ok = await asyncio.to_thread(self._health)
+            except Exception:  # noqa: BLE001
+                ok = False
+            n = self.counters["backlog"] = self.backlog()
+            self.counters["backlog_peak"] = max(self.counters["backlog_peak"], n)
+            if n > BACKLOG_WARN:
+                log.warning("OpenD 推送回调积压 %d 条", n)
+            if n > BACKLOG_REBUILD and monotonic() - self._rebuilt_at > BACKLOG_REBUILD_GAP_S:
+                self._rebuilt_at = monotonic()
+                return f"回调积压 {n} 条，清空旧推送"
+            if ok:
+                fails = 0
+                cur = self._conn_id()
+                if cur is not None and cur != conn:  # SDK 自己断线重连（已自动重订）：计数并补洞，不必再重建
+                    conn = cur
+                    self._note_reconnect("SDK 自动重连")
+                    self._fire_connected()
+                continue
+            fails += 1
+            self.counters["health_fails"] += 1
+            quiet = monotonic() - self.last_push_at
+            log.warning("OpenD 健康检查失败（连续 %d 次，%s，回调积压 %d）", fails,
+                        f"{quiet:.0f} s 没有推送" if self.last_push_at else "尚无推送", n)
+            if (fails >= HEALTH_FAILS and quiet >= PUSH_QUIET_S) or fails >= HEALTH_FAILS_MAX:
+                return f"健康检查连续失败 {fails} 次"
+        return ""
+
+    def force_resubscribe(self, reason: str) -> bool:
+        """事件循环线程调用（看门狗）：重建连接 = 清空旧推送 + 重新注册全部订阅，连上后触发补洞。未连接时 False（主循环本来就在重连）。"""
+        if self.ctx is None or self.state.status != "connected" or self._wake.is_set():
+            return False
+        self._rebuild_reason = reason
+        self._wake.set()
+        return True
+
+    async def _sleep(self, s: float) -> None:
+        """等 s 秒；stop() 或 force_resubscribe() 提前唤醒。"""
+        waits = {asyncio.ensure_future(self._stop.wait()), asyncio.ensure_future(self._wake.wait())}
+        try:
+            await asyncio.wait(waits, timeout=s, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for f in waits:
+                f.cancel()
 
     async def _close_ctx(self) -> None:
         ctx, self.ctx = self.ctx, None
+        self._gen += 1
         if ctx is not None:
             try:
                 await asyncio.to_thread(ctx.close)
@@ -207,6 +319,10 @@ class MoomooSource:
                                     "volume": r.get("volume"), "price_source": "Moomoo OpenD"}, "moomoo")
             if not bar or not in_kline_session(t, bar["time"]):  # 夜盘不入库、不入图
                 continue
+            if self._stale_bar(dt):  # 积压的旧推送：是那一分钟的半成品，晚到会盖掉补齐来的定稿
+                self.counters["stale_bars"] += 1
+                continue
+            self.last_bar_at[t] = monotonic()
             if r.get("turnover") is not None:
                 bar["turnover"] = r["turnover"]
             self.counters["kline"] += 1
@@ -218,6 +334,22 @@ class MoomooSource:
                     self.klines.upsert(t, dt.strftime("%Y-%m-%d"), bar)
                 except Exception as e:  # noqa: BLE001
                     log.warning("%s K 线入库入队失败: %s", t, e)
+
+    @staticmethod
+    def _stale_bar(end: datetime) -> bool:
+        """当日、且分钟末已过去 STALE_BAR_S 以上。非当日（休市时订阅补推的最后一根）不算。"""
+        now = datetime.now(ET)
+        return end.date() == now.date() and (now - end).total_seconds() > STALE_BAR_S
+
+    @staticmethod
+    def _stale_tick(stamp) -> bool:
+        try:
+            dt = datetime.fromisoformat(str(stamp))
+        except ValueError:
+            return False
+        dt = dt.astimezone(ET) if dt.tzinfo else dt.replace(tzinfo=ET)
+        now = datetime.now(ET)
+        return dt.date() == now.date() and (now - dt).total_seconds() > STALE_TICK_S
 
     def _push_bar(self, t, bar):
         with self._bar_lock:
@@ -317,6 +449,9 @@ class MoomooSource:
             if not t:
                 continue
             self.counters["ticker"] += 1
+            if self._stale_tick(r.get("time")):
+                self.counters["stale_ticks"] += 1
+                continue
             self.push_price(t, r.get("time"), r.get("price"), "OpenD trade")
             tk = {k: r.get(k) for k in ("time", "price", "volume", "turnover", "ticker_direction", "sequence", "type")}
             self.hub.publish_threadsafe(f"trade:{t}", {"type": "trade", "ticker": t, "trade": tk}, lossless=True)

@@ -1,13 +1,15 @@
 """HTTP / WebSocket 入口：无公式（编排）。
 
 请求处理只做：读内存状态，或把 SQLite 读放到 to_thread；写全部交给 SqliteStore 写线程队列。
-事件循环延迟由 `loop_lag` 任务实测，`/api/health` 暴露，用来证明主循环没被阻塞。
+事件循环延迟由 LoopMonitor 实测（单次 > 1.5 s 打 WARNING 并带现场），`/api/health` 暴露。
+大响应（矩阵 / 曲面 / 逐笔 / 期权流）的计算与 JSON 编码都在线程里完成（_offload），事件循环只发送字节。
 """
 from __future__ import annotations
 
 import asyncio
 import sys
 import contextlib
+import json
 import logging
 import time
 from datetime import datetime
@@ -15,7 +17,8 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import Response
 
 from app.bus import Hub
 from app.config import PROJECT_ROOT, Settings, check_data_root, get_settings
@@ -25,6 +28,7 @@ from app.sources.nightwatch import NightwatchClient
 from app.sources.router import CAPABILITIES, SourceRouter
 from app.storage.klines import KlineStore, overlay_live_bar
 from app.feed.health import LeaderLease
+from app.ops.loop_monitor import GcKeeper, LoopMonitor
 from app.services.chain_service import ChainService
 from app.services.orderflow_service import OrderflowService
 from app.services.spx_bars import IndexBarBuilder
@@ -34,7 +38,9 @@ from app.services.analytics_service import AnalyticsService
 from app.services.dealer_gex_service import DealerGexService, in_session
 from app.services.exposure_service import ExposureService
 from app.services.micro_service import MicroService
+from app.services.feed_watchdog import FLOW_LIMIT_S, KLINE_LIMIT_S, Channel, FeedWatchdog
 from app.services.kline_backfill import KlineBackfill
+from app.services.session_health import CORE as HEALTH_CORE, SessionHealth
 from app.services.heatmap_service import HeatmapService
 from app.services.structure_service import StructureService
 from app.services.replay_service import ReplayService
@@ -66,18 +72,45 @@ async def _json_body(request: Request) -> dict:
     return b if isinstance(b, dict) else {}
 
 
-class LoopLag:
-    """每 interval 睡一次，记录实际超时（ms）。"""
+def _encode(obj) -> bytes:
+    """与 JSONResponse 同口径；先走 C 编码器，遇到非基础类型才逐个转换（避免对整棵树跑 Python 层的 jsonable_encoder）。"""
+    kw = dict(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    try:
+        return json.dumps(obj, default=jsonable_encoder, **kw).encode("utf-8")
+    except TypeError:  # 非基础类型的键
+        return json.dumps(jsonable_encoder(obj), **kw).encode("utf-8")
 
-    def __init__(self, interval: float = 0.1):
-        self.interval, self.last_ms, self.max_ms = interval, 0.0, 0.0
 
-    async def run(self):
-        while True:
-            t0 = time.perf_counter()
-            await asyncio.sleep(self.interval)
-            lag = (time.perf_counter() - t0 - self.interval) * 1000
-            self.last_ms, self.max_ms = lag, max(self.max_ms, lag)
+async def _offload(fn, *a, **kw) -> Response:
+    """计算 + 编码都在线程里。"""
+    body = await asyncio.to_thread(lambda: _encode(fn(*a, **kw)))
+    return Response(body, media_type="application/json")
+
+
+WS_INLINE_ITEMS = 20  # 批次更大时编码放线程
+
+
+async def _ws_send(sock: WebSocket, msg: dict, n: int) -> None:
+    dump = lambda: json.dumps(msg, separators=(",", ":"), ensure_ascii=False)  # noqa: E731
+    await sock.send_text(dump() if n <= WS_INLINE_ITEMS else await asyncio.to_thread(dump))
+
+
+def _build_watchdog(s: Settings, *, moomoo, streams, backfill, gapfill, providers) -> FeedWatchdog:
+    core = [t for t in HEALTH_CORE if t in s.TICKERS]
+    opend = [t for t in core if s.moomoo_code(t) is not None]
+
+    def oldest_bar() -> float | None:
+        return None if any(t not in moomoo.last_bar_at for t in opend) else min(moomoo.last_bar_at[t] for t in opend)
+
+    return FeedWatchdog([
+        Channel("kline_spx", "SPX K 线", KLINE_LIMIT_S, lambda: streams.last_index_at.get("SPX"),
+                streams.index.force_reconnect, gapfill.force,
+                lambda: "SPX" in core and "SPX" not in opend and streams.index_state.enabled),
+        Channel("kline_opend", "/".join(opend) + " K 线", KLINE_LIMIT_S, oldest_bar, moomoo.force_resubscribe,
+                lambda day: backfill.force(opend, day),
+                lambda: bool(opend) and moomoo.state.enabled and not moomoo.muted),
+        Channel("flow", "期权逐笔", FLOW_LIMIT_S, lambda: streams.last_flow_at.get("*"), streams.flow.force_reconnect,
+                enabled=lambda: streams.flow_state.enabled)])
 
 
 def _save_terminal(s: Settings, terminal: TerminalStore, dealer, chain, analytics) -> None:
@@ -158,7 +191,8 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         flow_universe = list(dict.fromkeys([*s.TICKERS, *s.scanner_tickers()]))  # 扫描池也接实时期权流（0 units）
         flow = OrderflowService(hub, main_db, tickers=flow_universe, r=s.RATE_R, q_of=s.div_yield,
                                 delta_lookup=chain.delta_lookup, publish_s=s.ORDERFLOW_PUBLISH_S,
-                                snapshot_dir=s.data_root / "cache" / "orderflow")  # 引擎快照：重启只补增量
+                                snapshot_dir=s.data_root / "cache" / "orderflow",
+                                spill_dir=s.data_root / "cache" / "flow_spill")  # 引擎快照：重启只补增量
         await asyncio.wrap_future(flow.ensure_schema())
         backfill = KlineBackfill(s, hub, klines, providers, **(backfill_kwargs or {}))  # 当前券商补齐 K 线（0 units）
         await asyncio.wrap_future(backfill.ensure_schema())
@@ -260,7 +294,11 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         flow_panel = FlowPanelService(s, hub, main_db, replay, flow, flow_universe)  # 规格 2.3 三层面板（0 units）
         flow.sink = flow_panel  # 必须在 flow.start 之前接上
         flow_panel.start(after=tape.warmed, backfill=start_sources)
-        lag = LoopLag()
+        lag = LoopMonitor()
+        watchdog = _build_watchdog(s, moomoo=moomoo, streams=streams, backfill=backfill, gapfill=gapfill, providers=providers)
+        moomoo.on_connected.append(lambda again: watchdog.reconnected("kline_opend") if again else backfill.kick())
+        session = SessionHealth(s.data_root / "cache" / "session_health", flow=flow, main_db=main_db, kdb=kdb, moomoo=moomoo,
+                                streams=streams, loop=lag, watchdog=watchdog, gc_keeper=GcKeeper())
         tasks = [asyncio.create_task(lag.run(), name="loop-lag")]
         flow.start(replay_today=replay_flow, core=s.WARM_TICKERS)
         if start_sources:
@@ -280,6 +318,8 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             heatmap.start(after=tape.warmed)
             uoa.start(after=tape.warmed)
             vol.start(after=tape.warmed)
+            tasks.append(asyncio.create_task(watchdog.run(), name="feed-watchdog"))
+            tasks.append(asyncio.create_task(session.run(), name="session-health"))
         if analytics_loop:
             tasks.append(asyncio.create_task(_analytics_loop(
                 analytics, s, lambda: _save_terminal(s, terminal, dealer, chain, analytics)), name="analytics"))
@@ -291,7 +331,8 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
                                   analytics=analytics, replay=replay, tape=tape, scanner=scanner, providers=providers, gapfill=gapfill,
                                   backfill=backfill, terminal=terminal, exposures=expo, structure=structure,
                                   heatmap=heatmap, time_sales=time_sales, uoa=uoa,
-                                  flow_panel=flow_panel, vol=vol, vendor_heatmap=vendor_heatmap, micro=micro)
+                                  flow_panel=flow_panel, vol=vol, vendor_heatmap=vendor_heatmap, micro=micro,
+                                  watchdog=watchdog, session_health=session)
         # SQLite reads and feed processing compete for the GIL on Windows.
         previous_interval = sys.getswitchinterval()
         sys.setswitchinterval(min(previous_interval, 0.001))
@@ -319,6 +360,8 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             # 3) 互不依赖的服务并行停止，4) 最后关库：写线程把队列一次事务排空 → TRUNCATE checkpoint
             await step("streams", streams.stop)
             await tstep("orderflow", flow.stop, timeout=None)
+            if start_sources:
+                await tstep("session_health", session.tick)
             for svc in (chain, gapfill, backfill, dealer, vendor_heatmap, scanner):
                 await step(type(svc).__name__, svc.stop)
             await asyncio.gather(
@@ -346,6 +389,9 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
 
     @app.get("/api/health")
     async def health():
+        return await _offload(_health_view)
+
+    def _health_view() -> dict:
         a = st()
         return {
             "ok": True, "uptime_s": round(time.time() - a.started_at, 1),
@@ -355,7 +401,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
                                  "total_cap": a.settings.NIGHTWATCH_DAILY_UNITS, "non_heatmap_cap": a.settings.NIGHTWATCH_DAILY_UNITS // 5},
             "stores": {"main": a.main_db.snapshot(), "klines": a.kdb.snapshot()},
             "hub": {"subscribers": a.hub.subscriber_count, "published": a.hub.published},
-            "loop_lag_ms": {"last": round(a.lag.last_ms, 2), "max": round(a.lag.max_ms, 2)},
+            "loop_lag_ms": a.lag.snapshot(),
             "warmup": {"flow": a.flow.snap_stats, "flow_core_ready": a.flow.core_ready.is_set()},
             "kline_backfill": a.backfill.state,
             "exposures": a.exposures.health(),
@@ -370,6 +416,11 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             "replay": {"day": a.replay.day, "status": a.replay.status, "active": a.replay.active()},
             "spx_gap_fill": {**a.gapfill.state, "gaps_seen": a.spx.gaps_seen},
         }
+
+    @app.get("/api/session-health")
+    async def session_health_view(day: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$")):
+        """每日数据自检：缺失分钟、写库失败 / 补录、WAL 峰值、OpenD 重连、最大循环卡顿，以及能否计入样本外。只读，0 units。"""
+        return await _offload(st().session_health.view, day)
 
     @app.get("/api/tickers")
     async def tickers():
@@ -432,8 +483,8 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             day = days[-1]
         bars = overlay_live_bar(await a.klines.abars(t, day), a.hub.latest(f"bar:{t}", "1m"), day, t)
         a.backfill.request(t, day)  # 该日不完整 → 后台用当前券商补齐，完成后推送 klines:{T}
-        return {"ticker": t, "day": day, "bars": bars, "status": "ok" if bars else "unavailable",
-                "has_volume": t != "SPX"}
+        return await _offload(lambda: {"ticker": t, "day": day, "bars": bars, "status": "ok" if bars else "unavailable",
+                                       "has_volume": t != "SPX"})
 
     @app.post("/api/admin/shutdown")
     async def admin_shutdown(request: Request):
@@ -454,8 +505,11 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
 
     @app.get("/api/feed-health")
     async def feed_health():
+        return await _offload(_feed_health_view)
+
+    def _feed_health_view() -> dict:
         a = st()
-        return {"streams": a.streams.snapshot(), "moomoo": a.router.snapshot().get("moomoo"),
+        return {"watchdog": a.watchdog.snapshot(), "streams": a.streams.snapshot(), "moomoo": a.router.snapshot().get("moomoo"),
                 "chain": {"runs": a.chain.runs, "errors": a.chain.last_error, "timeouts": a.chain.timeouts, "restarts": a.chain.restarts,
                           "ok_age_s": {k: round(time.monotonic() - v, 1) for k, v in a.chain.last_ok.items()}},
                 "orderflow": {"rows": a.flow.rows_processed, "bad_rows": a.flow.bad_rows, "gaps": a.flow.gaps[-10:],
@@ -498,7 +552,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             return {"ticker": t, "status": "waiting" if ok else "unavailable"}
         if mode not in ("total", "put_call"):
             raise HTTPException(400, "mode ∈ total|put_call")
-        return hiro_view(snap, series, mode, next_expiry, all_trades)
+        return await _offload(hiro_view, snap, series, mode, next_expiry, all_trades)
 
     def _levels_for(t: str) -> dict:
         """真实 dealer-gex 优先（核心三标的盘中 60 s + 08:30–09:30 预热 1 次）；没有 → Moomoo 链估算（SPY/QQQ）。"""
@@ -554,7 +608,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
     async def surface(ticker: str):
         """module3-5 §3.1/§3.2 曲面与偏度；附最近到期日 OTM 表。休市 → 回放日最后一帧本地链重算（同一公式）。"""
         t = _ticker(ticker)
-        return await asyncio.to_thread(st().tape.surface, t, st().analytics.surface_view(t))
+        return await _offload(st().tape.surface, t, st().analytics.surface_view(t))
 
     @app.get("/api/strike-ladder")
     async def strike_ladder(ticker: str = "", symbol: str = "", mode: str = "realtime", rows: int = 10):
@@ -562,20 +616,20 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         t = _ticker(symbol or ticker)
         if mode not in ("realtime", "day", "oi"):
             raise HTTPException(400, "mode ∈ realtime|day|oi")
-        return await asyncio.to_thread(st().tape.strike_ladder, t, mode, max(1, min(rows, 20)))
+        return await _offload(st().tape.strike_ladder, t, mode, max(1, min(rows, 20)))
 
     @app.get("/api/feed")
     async def option_feed(ticker: str = "", symbol: str = "", limit: int = 100, min_usd: float = 0.0):
         """module2 §2.1：近期期权逐笔（四级分类器方向、权利金、Δ）；休市回放上一交易日。"""
         t = _ticker(symbol or ticker)
-        return await asyncio.to_thread(st().tape.feed, t, max(1, min(limit, 500)), max(0.0, min_usd))
+        return await _offload(st().tape.feed, t, max(1, min(limit, 500)), max(0.0, min_usd))
 
     @app.get("/api/orderflow/tape")
     async def orderflow_tape(ticker: str = "", symbol: str = "", contract: str = "", limit: int = 300,
                              min_usd: float = 0.0):
         """规格 2.1：逐笔成交明细（四级分类、strict / full 双轨）+ 全日标签分布；实时增量走 WS 主题 tape:{T}。"""
         t = _ticker(symbol or ticker)
-        return await asyncio.to_thread(st().time_sales.view, t, contract, max(1, min(limit, 1000)), max(0.0, min_usd))
+        return await _offload(st().time_sales.view, t, contract, max(1, min(limit, 1000)), max(0.0, min_usd))
 
     @app.get("/api/flow/panel")
     async def flow_panel_view(ticker: str, window: int = 0, otm_only: bool = False):
@@ -586,7 +640,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             raise HTTPException(404, f"未配置的标的 {t}")
         if window not in (0, 5, 15, 60):
             raise HTTPException(400, "window ∈ 0|5|15|60")
-        return await asyncio.to_thread(st().flow_panel.view, t, window=window, otm_only=otm_only)
+        return await _offload(st().flow_panel.view, t, window=window, otm_only=otm_only)
 
     def _vol_at(day: str, at: str) -> datetime | None:
         rp = st().replay
@@ -605,7 +659,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
     @app.get("/api/vol/surface")
     async def vol_surface_view(ticker: str, day: str = "", at: str = ""):
         """规格 3.1：各到期日隐含远期 / q_HTB / R² / 去美式化盘口 IV / eSSVI 参数 / 无套利核验 + 期限结构；实时走 WS 主题 volsurf:{T}。"""
-        return await asyncio.to_thread(st().vol.surface_view, _ticker(ticker), _vol_at(day, at))
+        return await _offload(st().vol.surface_view, _ticker(ticker), _vol_at(day, at))
 
     @app.get("/api/vol/rnd")
     async def vol_rnd(ticker: str, expiry: str = "", dte: int | None = Query(None, ge=0),
@@ -630,14 +684,14 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
                 raise HTTPException(400, "event 格式：YYYY-MM-DD:BMO|DMH|AMC") from e
         if move is not None and not 0 < move < 100:
             raise HTTPException(400, "move ∈ (0, 100)")
-        return await asyncio.to_thread(st().vol.cone_view, _ticker(ticker), ev, None if move is None else move / 100, _vol_at(day, at))
+        return await _offload(st().vol.cone_view, _ticker(ticker), ev, None if move is None else move / 100, _vol_at(day, at))
 
     @app.get("/api/vol/micro")
     async def vol_micro_view(ticker: str, season: int = 15, day: str = "", at: str = ""):
         """规格 3.2：Tilt / Richness / Flex / Shear / Liquidity 日内序列 + 13 个半小时段季节性；实时走 WS 主题 volmicro:{T}。"""
         if season not in (15, 30, 45):
             raise HTTPException(400, "season ∈ 15|30|45")
-        return await asyncio.to_thread(st().vol.micro_view, _ticker(ticker), season, _vol_at(day, at))
+        return await _offload(st().vol.micro_view, _ticker(ticker), season, _vol_at(day, at))
 
     @app.get("/api/scanner/uoa")
     async def scanner_uoa(ticker: str = "", types: str = "", limit: int = 300, min_usd: float = 0.0):
@@ -646,7 +700,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         if t and t not in st().uoa.tickers:
             raise HTTPException(404, f"未配置的标的 {t}")
         ty = [x.strip().upper() for x in types.split(",") if x.strip()]
-        return await asyncio.to_thread(st().uoa.view, t, ty, max(1, min(limit, 1000)), max(0.0, min_usd))
+        return await _offload(st().uoa.view, t, ty, max(1, min(limit, 1000)), max(0.0, min_usd))
 
     _quotes_cache: dict = {}
 
@@ -683,11 +737,11 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         sc = st().scanner
         if sc.result() is None or sc.result().get("from_snapshot"):
             sc.kick()  # 后台算一轮（已在算则忽略）
-        return sc.snapshot()
+        return await _offload(sc.snapshot)
 
     @app.get("/api/vol-cone")
     async def vol_cone(ticker: str):
-        return st().analytics.cone_view(_ticker(ticker))
+        return await _offload(st().analytics.cone_view, _ticker(ticker))
 
     @app.get("/api/em")
     async def expected_move(ticker: str):
@@ -700,11 +754,11 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
 
     @app.get("/api/noise")
     async def noise(ticker: str):
-        return st().analytics.noise_view(_ticker(ticker))
+        return await _offload(st().analytics.noise_view, _ticker(ticker))
 
     @app.get("/api/qscore")
     async def qscore(ticker: str):
-        return st().analytics.qscore_view(_ticker(ticker))
+        return await _offload(st().analytics.qscore_view, _ticker(ticker))
 
     @app.get("/api/signals")
     async def signals(ticker: str):
@@ -744,7 +798,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             if not st().chain._has_chain(t):
                 return {"ticker": t, "status": "no_source", "model": model, "by_strike": None}
             try:
-                return await asyncio.to_thread(lambda: st().exposures.view(
+                return await _offload(lambda: st().exposures.view(
                     t, model=model, basis=basis, scope=scope, metric=metric))
             except ValueError as e:
                 raise HTTPException(400, str(e)) from e
@@ -779,20 +833,20 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         day=YYYY-MM-DD 回放该日全天；首次计算较久时先返回 status=building 与 progress。"""
         t = _ticker(ticker)
         try:
-            return await asyncio.to_thread(st().micro.pulse_view, t, day)
+            return await _offload(st().micro.pulse_view, t, day)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
 
     @app.get("/api/microstructure")
     async def microstructure_view(ticker: str):
         """任务 2：0DTE Liq/Flex 盘口微结构（含 size_backed 护栏 / 低频采样标记 / 已验证拐点信号）。"""
-        return await asyncio.to_thread(st().micro.micro_view, _ticker(ticker))
+        return await _offload(st().micro.micro_view, _ticker(ticker))
 
     @app.get("/api/hgreeks")
     async def hgreeks_view(ticker: str, delta_spot_pct_5m: float = 0.0, delta_iv_pts_5m: float = 0.0):
         """任务 4：高阶 Greeks / 三因子对冲流（Charm 双口径）/ RND 墙体防坍缩 / Speed Cliff / Zomma Flip / 情景推演。"""
         t = _ticker(ticker)
-        return await asyncio.to_thread(lambda: st().micro.hgreeks_view(
+        return await _offload(lambda: st().micro.hgreeks_view(
             t, delta_spot_pct_5m=delta_spot_pct_5m, delta_iv_pts_5m=delta_iv_pts_5m))
 
     @app.get("/api/structure-levels")
@@ -800,7 +854,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         """规格 1.2 关键市场结构点位（本机计算，只读内存）。model=naive|orderflow 为 Q̂ 口径；/api/levels 不变。"""
         t = _ticker(ticker)
         try:
-            return st().structure.view(t, model=model)
+            return await _offload(st().structure.view, t, model=model)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
 
@@ -812,7 +866,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         if t not in hm.core + hm.watch:
             raise HTTPException(404, '不在 Heatmap 池')
         item = hm.profiles.get(t)
-        return {'ticker': t, 'status': 'ok' if item else 'unavailable', 'profile': item}
+        return await _offload(lambda: {'ticker': t, 'status': 'ok' if item else 'unavailable', 'profile': item})
 
     @app.get("/api/pressure-map")
     async def pressure_map(ticker: str, lens: str = "gamma", scope: str = "all", mode: str = "continuous_chain",
@@ -823,10 +877,8 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         since=<上次响应的 version>：只返回当前分钟列的变化（delta=true）；条件不满足时自动退回整图。"""
         t = _ticker(ticker)
         try:
-            from starlette.concurrency import run_in_threadpool
-            hm = st().heatmap
-            return JSONResponse(await run_in_threadpool(
-                lambda: hm.view(t, lens=lens, scope=scope, mode=mode, model=model, granularity=granularity, at=at, since=since)))
+            return await _offload(st().heatmap.view, t, lens=lens, scope=scope, mode=mode, model=model,
+                                  granularity=granularity, at=at, since=since)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
 
@@ -862,7 +914,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             while not rtask.done():
                 items = await sub.next_batch(timeout=interval)
                 if items:
-                    await sock.send_json({"type": "batch", "items": items})
+                    await _ws_send(sock, {"type": "batch", "items": items}, len(items))
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:

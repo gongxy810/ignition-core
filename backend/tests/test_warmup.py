@@ -125,6 +125,7 @@ def test_flow_live_write_failure_is_counted_and_alerts(tmp_path, monkeypatch, ca
     path = tmp_path / "f.db"
     _insert(path, [_row(0)])
     db = SqliteStore(path).start()
+    db.lock_retries, db.lock_backoff_s = 1, 0.01
     svc = OrderflowService(Hub(), db, tickers=["SPY"], r=0.04, q_of=lambda t: 0.0, persist=True)
 
     def boom(con, rows):
@@ -138,6 +139,7 @@ def test_flow_live_write_failure_is_counted_and_alerts(tmp_path, monkeypatch, ca
             time.sleep(0.02)
     w = svc.write_stats
     assert (w["batches_failed"], w["rows_failed"], w["consecutive_failures"], w["alerting"]) == (2, 5, 2, True)
+    assert (w["rows_pending"], w["rows_lost"]) == (5, 0)   # 重试用尽 → 进补录文件，不丢
     assert "database is locked" in w["last_error"] and w["last_error_at"]
     assert sum("flow_live 写库失败" in r.message for r in caplog.records) == 1   # 限频：30 s 内只报第一条
     monkeypatch.undo()   # 恢复正常写 → 告警解除、计数保留
@@ -145,7 +147,9 @@ def test_flow_live_write_failure_is_counted_and_alerts(tmp_path, monkeypatch, ca
     deadline = time.time() + 5
     while not svc.write_stats["batches_ok"] and time.time() < deadline:
         time.sleep(0.02)
+    n = db.query("SELECT COUNT(*) n FROM flow_live")[0]["n"]
     db.close()
+    assert n == 1 + 5 + 1 and (w["rows_refilled"], w["rows_pending"]) == (5, 0)   # 锁释放后的第一批带着补录一起入库
     assert (w["batches_ok"], w["alerting"], w["consecutive_failures"], w["rows_failed"]) == (1, False, 0, 5)
 
 

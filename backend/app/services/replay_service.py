@@ -72,6 +72,12 @@ def pick_replay_day(candidates: list[str], now: datetime) -> str | None:
     return max(ok) if ok else None
 
 
+# 等价于 SELECT DISTINCT session_date FROM flow_live，但沿索引逐日跳跃（毫秒级）；DISTINCT 要扫完整个索引（数千万行）
+FLOW_DAYS_SQL = ("WITH RECURSIVE d(session_date) AS (SELECT MIN(session_date) FROM flow_live UNION ALL "
+                 "SELECT (SELECT MIN(session_date) FROM flow_live WHERE session_date>d.session_date) FROM d "
+                 "WHERE d.session_date IS NOT NULL) SELECT session_date FROM d WHERE session_date IS NOT NULL")
+
+
 class ReplayService:
     def __init__(self, settings: Settings, main_db, klines, *, now_fn=None):
         self.s, self.db, self.klines = settings, main_db, klines
@@ -123,7 +129,7 @@ class ReplayService:
     def _candidates(self) -> list[str]:
         days = {p.name.split("=", 1)[1] for p in self.s.lake_dir.glob("session_date_et=*") if p.is_dir()}
         try:
-            days |= {r["session_date"] for r in self.db.query("SELECT DISTINCT session_date FROM flow_live")}
+            days |= {r["session_date"] for r in self.db.query(FLOW_DAYS_SQL)}
         except Exception:  # noqa: BLE001
             pass
         return sorted(days)

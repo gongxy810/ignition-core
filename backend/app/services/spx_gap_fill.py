@@ -117,7 +117,7 @@ async def fetch_yahoo(day, want, now, transport=None):
     start = datetime.fromisoformat(day).replace(tzinfo=ET)
     params = {"interval": "1m", "period1": int(start.timestamp()),
               "period2": int((start + timedelta(days=1)).timestamp()), "includePrePost": "false"}
-    async with httpx.AsyncClient(transport=transport, timeout=10) as client:
+    async with await asyncio.to_thread(lambda: httpx.AsyncClient(transport=transport, timeout=10)) as client:
         response = await client.get(YAHOO_URL, params=params, headers={"User-Agent": "Mozilla/5.0"})
         response.raise_for_status()
         chart = response.json()["chart"]["result"][0]
@@ -144,6 +144,11 @@ class SpxGapFiller:
                       "last_error": None, "last_yahoo_at": None}
 
     def kick(self) -> None:
+        self._kick.set()
+
+    def force(self, day: str) -> None:
+        """重连后立即补洞：跳过该日 Yahoo 的冷却（仍是 0 units 的免费源；调用方自带限频）。"""
+        self._yahoo_next.pop(day, None)
         self._kick.set()
 
     def _write(self, day: str, bars: list[dict]) -> int:

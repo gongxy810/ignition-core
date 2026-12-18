@@ -62,7 +62,7 @@ def test_live_flow_during_paged_replay(monkeypatch):
     for n, t in enumerate(["SPX", "SPY", "SPY"]):
         db.execute("INSERT INTO flow_live VALUES (?,?,?,?,?)", (str(n), day, t, "", json.dumps({"id": n})))
     svc = of.OrderflowService(Hub(), SimpleNamespace(query=lambda *a: db.execute(*a).fetchall()),
-                              tickers=["SPX","SPY"], r=0, q_of=lambda t: 0)
+                              tickers=["SPX","SPY"], r=0, q_of=lambda t: 0, persist=False)
     monkeypatch.setattr(of, "REPLAY_CHUNK", 1)
     seen = []
     svc._process = lambda rows, persist: seen.extend(r["id"] for r in rows)

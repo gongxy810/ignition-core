@@ -53,7 +53,9 @@ class StreamToken:
     async def get(self) -> dict:
         if self._data and time.time() < self._exp - 60:
             return self._data
-        async with httpx.AsyncClient(timeout=12.0, trust_env=False, transport=self._transport) as c:
+        # 构造客户端会同步加载 SSL 证书（Windows 上约 0.3 s），放线程，不卡事件循环
+        async with await asyncio.to_thread(
+                lambda: httpx.AsyncClient(timeout=12.0, trust_env=False, transport=self._transport)) as c:
             r = await c.post(f"{self.s.DEALER_GEX_API_URL.rstrip('/')}/stream/token",
                              headers={"Authorization": f"Bearer {self.s.DEALER_GEX_API_KEY}"})
         if r.status_code in (401, 402, 403):
@@ -155,6 +157,10 @@ class NightwatchStreams:
                                         watchdog=HawkesPhiWatchdog(settings.FEED_MU_INDEX))
         self.rows_in = 0
         self.ticks_in = 0
+        self.dropped_frames = {"flow": 0, "stock": 0}
+        # 数据到达时间（monotonic），供看门狗判断「连着但没数据」：flow 按标的 + "*"（任意标的），index 按标的
+        self.last_flow_at: dict[str, float] = {}
+        self.last_index_at: dict[str, float] = {}
         self._tasks: list[asyncio.Task] = []
 
     def start(self) -> None:
@@ -172,6 +178,7 @@ class NightwatchStreams:
         try:
             self._q.put_nowait((kind, payload))
         except asyncio.QueueFull:
+            self.dropped_frames[kind] = self.dropped_frames.get(kind, 0) + 1
             log.warning("夜航社分发队列已满，丢弃 1 帧 %s", kind)
 
     def _handle(self, kind: str, payload) -> None:
@@ -249,6 +256,10 @@ class NightwatchStreams:
                 rows = [r for r in msg.get("rows") or [] if isinstance(r, dict)]
                 if rows:
                     self.rows_in += len(rows)
+                    at = time.monotonic()
+                    self.last_flow_at["*"] = at
+                    for t in {str(x.get("ticker") or "").upper() for x in rows}:
+                        self.last_flow_at["SPX" if t == "SPXW" else t] = at
                     sup.event()
                     self._put("flow", rows)
 
@@ -324,6 +335,9 @@ class NightwatchStreams:
                          if isinstance(r, dict) and r.get("index_points") and r.get("as_of") and r.get("ticker")]
                 if ticks:
                     self.ticks_in += len(ticks)
+                    at = time.monotonic()
+                    for t, _, _ in ticks:
+                        self.last_index_at[t] = at
                     sup.event()
                     self._put("index", ticks)
             elif kind == "data" and msg.get("channel") == "stock-trades":
@@ -334,7 +348,8 @@ class NightwatchStreams:
 
     def snapshot(self) -> dict:
         return {"flow": {**self.flow.snapshot(), "rows_in": self.rows_in, "tickers": len(self.flow_filter),
-                         "fallback_10": self.flow_fallback, "resyncs": self.resyncs, "last_resync": self.last_resync},
+                         "fallback_10": self.flow_fallback, "resyncs": self.resyncs, "last_resync": self.last_resync,
+                         "dropped_frames": dict(self.dropped_frames)},
                 "index": {**self.index.snapshot(), "ticks_in": self.ticks_in,
                           "option_quotes": {"state": self.quote_state, "rows_in": self.quote_count,
                                             "contracts": self.quote_active, "limit": self.quote_limit},

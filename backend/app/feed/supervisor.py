@@ -27,6 +27,7 @@ FATAL_AUTH_CODES = {3000}
 TOKEN_CODES = {4001, 4003}
 DAILY_CAP_CODE = 4009
 CIRCUIT_PROBE_S = 300.0
+FORCE_GAP_S = 3.0  # 主动断开后等服务端释放旧连接，再连：否则同账户两条连接会触发 4409
 
 
 def _seconds_to_et_midnight() -> float:
@@ -43,6 +44,10 @@ def close_code(exc: BaseException) -> int | None:
         if frame is not None and getattr(frame, "code", None):
             return frame.code
     return getattr(exc, "code", None)
+
+
+class ForcedReconnect(Exception):
+    """看门狗判定「连着但没数据」，主动断开重连重订。"""
 
 
 class UpstreamSupervisor:
@@ -69,6 +74,10 @@ class UpstreamSupervisor:
         self.gaps: list[dict] = []
         self.connects = 0
         self._stop = asyncio.Event()
+        self._force = asyncio.Event()
+        self._force_reason = ""
+        self.forced = 0
+        self.force_gap_s = FORCE_GAP_S
         self._gap_start: float | None = None
 
     async def _sleep(self, s: float) -> None:
@@ -79,6 +88,29 @@ class UpstreamSupervisor:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def force_reconnect(self, reason: str) -> bool:
+        """事件循环线程调用：断开当前会话并重新订阅。不在会话中（退避 / 熔断 / 门控 / 无租约）→ False，交给原有流程，绝不绕过 4409 熔断。"""
+        if self.fsm not in ("STREAMING", "CONNECTING") or self._force.is_set():
+            return False
+        self._force_reason = reason
+        self._force.set()
+        return True
+
+    async def _run_session(self, ws) -> None:
+        """会话与「强制重连」信号竞速。"""
+        sess = asyncio.ensure_future(self.session(ws, self))
+        force = asyncio.ensure_future(self._force.wait())
+        try:
+            await asyncio.wait({sess, force}, return_when=asyncio.FIRST_COMPLETED)
+            if not sess.done():
+                raise ForcedReconnect(self._force_reason)
+            sess.result()
+        finally:
+            for f in (sess, force):
+                if not f.done():
+                    f.cancel()
+            await asyncio.gather(sess, force, return_exceptions=True)
 
     # session 回调
     def frame(self) -> None:
@@ -115,14 +147,20 @@ class UpstreamSupervisor:
                 await self._sleep(self.gate_poll_s)
                 continue
             self.fsm, self.state.status = "CONNECTING", "connecting"
-            code = None
+            self._force.clear()
+            code, forced = None, False
             try:
                 async with self.connector() as ws:
                     self.connects += 1
-                    await self.session(ws, self)
+                    await self._run_session(ws)
                 delay = D_BASE
             except asyncio.CancelledError:
                 raise
+            except ForcedReconnect as e:
+                forced = True
+                self.forced += 1
+                self.state.detail = f"看门狗强制重连：{e}"
+                log.warning("[%s] 强制断开并重新订阅：%s", self.name, e)
             except Exception as e:  # noqa: BLE001
                 code = close_code(e)
                 self.state.detail = f"{type(e).__name__}: {e}"[:200]
@@ -135,6 +173,10 @@ class UpstreamSupervisor:
                 self._gap_start = time.time()
             if self.state.status == "connected":
                 self.state.status = "connecting"
+            if forced:
+                self.fsm = "FORCED_RECONNECT"
+                await self._sleep(self.force_gap_s)
+                continue
             if code == 4409:
                 self.consecutive_4409 += 1
                 self._alert(4409, "同账户多连接冲突（4409），停止盲目重连")
@@ -184,7 +226,7 @@ class UpstreamSupervisor:
         self.consecutive_4409 = self.consecutive_auth = 0
 
     def snapshot(self) -> dict:
-        out = {"fsm": self.fsm, "last_close": self.last_close, "connects": self.connects, "alerts": self.alerts[-5:],
+        out = {"fsm": self.fsm, "last_close": self.last_close, "connects": self.connects, "forced": self.forced, "alerts": self.alerts[-5:],
                "lease": {"held": self.lease.held, "epoch": self.lease.epoch}, "gaps": self.gaps[-10:]}
         if self.watchdog is not None:
             from datetime import datetime

@@ -137,7 +137,17 @@ export interface ModelExposuresResp {
   frames?: number; rebuilding?: string | null; rebuilt?: boolean;
 }
 
+/** 后端数据活性看门狗（services/feed_watchdog.py） */
+export interface WatchdogResp {
+  state: 'ok' | 'idle' | 'recovering';
+  message?: string | null;
+  channels?: Record<string, { label: string; status: string; age_s: number | null; limit_s: number; fired: number }>;
+  fired?: number;
+}
+
 export interface FeedHealthResp {
+  watchdog?: WatchdogResp | null;
+  orderflow?: { write?: { rows_pending?: number; rows_lost?: number } } | null;
   moomoo?: { enabled?: boolean; status?: string; detail?: string } | null;
   dealer_gex?: { units?: number; cap?: number };
   analytics?: { runs?: number };

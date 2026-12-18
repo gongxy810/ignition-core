@@ -17,6 +17,7 @@ import { StructureMenu } from './StructureMenu';
 import { resetSide } from './sideLayout';
 import { saveBox } from './floatBox';
 import { VixTag } from './VixTag';
+import { feedBadge } from './feedBadge';
 import type { GlobalPanel, TickerPanel } from './panelStore';
 
 /**
@@ -56,8 +57,7 @@ export const TopBar: React.FC<Props> = ({ tickers, ticker, ws, wsStatus, panel, 
   const phase = sessionPhase(clock.minute, clock.weekend);
   const regime = gammaRegime(panel.levels);
   const info = tickers.find((t) => t.ticker === ticker);
-  const moomoo = global.feed?.moomoo;
-  const feedOk = moomoo?.status === 'connected';
+  const feed = feedBadge(global.feed);
   const hiro = panel.flow?.status === 'ok' ? panel.flow.hiro : undefined;
   const tone = (v: unknown) => (typeof v !== 'number' ? 'dim' : v >= 0 ? 'up' : 'down');
   const items = levelItems(panel.levels, panel.em, gexLookupFrom(panel.exposures?.by_strike, panel.levels?.nodes));
@@ -77,8 +77,8 @@ export const TopBar: React.FC<Props> = ({ tickers, ticker, ws, wsStatus, panel, 
         <VixTag />
         <span className={`badge tone-${phase.tone}`} data-testid="phase">ET {clock.hhmm} · {phase.label}</span>
         {regime && <span className={`badge ${regime === 'pos' ? 'tone-up' : 'tone-down'}`}>{regime === 'pos' ? '正γ' : '负γ'}</span>}
-        <span className={`badge ${feedOk ? 'tone-up' : 'tone-down'}`} title={moomoo?.detail ?? 'Moomoo OpenD'}>
-          <i className="dot" />Feed
+        <span className={`badge tone-${feed.tone}`} data-testid="feed-badge" title={feed.title}>
+          <i className="dot" />{feed.label}
         </span>
         <ProviderSwitch />
         {info && !info.live && <span className="badge tone-mute">离线 · 仅历史</span>}
