@@ -16,9 +16,9 @@ NOW = datetime(2026, 12, 15, 11, 0, tzinfo=ET)
 TODAY = NOW.date()
 
 
-def _micro(frame=None, rows=(), now=NOW):
+def _micro(frame=None, rows=(), now=NOW, klines=None):
     from app.services.micro_service import MicroService
-    return MicroService(None, None, FakeStore(list(rows)), FakeKlines(), FakeExpo(frame), now_fn=lambda: now)
+    return MicroService(None, None, FakeStore(list(rows)), klines or FakeKlines(), FakeExpo(frame), now_fn=lambda: now)
 
 
 def _smile(rr25, expiry=TODAY.isoformat(), dte=0):
@@ -57,8 +57,8 @@ def test_replay_day_without_smile_is_unavailable():
 def test_pulse_production_path_respects_call_rich():
     """生产路径（pulse_view → _pulse_step → _call_split），不是直接调纯函数。"""
     rows = flow(NOW - timedelta(minutes=20), 20)
-    s = _micro(rows=rows)
-    s._chains["SPY"] = (None, 700.0, NOW)
+    from tests.test_micro_service import FlatKlines
+    s = _micro(rows=rows, klines=FlatKlines())                   # 现货来自分钟 K 线（审计 P0-02 后不再用链现货回填）
     s.smile_fn = _smile(-0.02)                                   # Put 偏贵 + Call 主动买 100% 也不能报逼空
     cs = s.pulse_view("SPY")["call_split"]
     assert cs["state"] is None and cs["status"] == "not_call_rich" and cs["inputs"]["call_active_buy_share"] == 1.0

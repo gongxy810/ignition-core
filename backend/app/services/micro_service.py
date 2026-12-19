@@ -106,14 +106,20 @@ class MicroService:
         return snap
 
     # ---------------- Flow Pulse ----------------
-    def _spot_at_fn(self, t: str, day: str, fallback: float | None):
+    CHAIN_SPOT_MAX_AGE_S = 60.0
+
+    def _spot_at_fn(self, t: str, day: str, fallback: tuple[float, float] | None):
+        """fallback = (链现货, 链来源时刻)。无 K 线时只在 0 <= ts − 来源时刻 <= 60s 用它，绝不回填更早的格点（审计 P0-02）。"""
         bars = sorted(self.klines.bars(t, day) or [], key=lambda b: b["time"]) if self.klines else []
         times = [b["time"] for b in bars]
 
         def at(ts: float) -> float | None:
             # K 线 time = 分钟末标注的美东挂钟秒（非真实 epoch）：先把 ts 换成 ET 挂钟秒；只取标注 <= ts 的收盘（因果）
             if not bars:
-                return fallback
+                if fallback is None:
+                    return None
+                spot, src = fallback
+                return spot if 0.0 <= ts - src <= self.CHAIN_SPOT_MAX_AGE_S else None
             wall = ts + datetime.fromtimestamp(ts, ET).utcoffset().total_seconds()
             i = int(np.searchsorted(times, wall, side="right")) - 1
             return float(bars[i]["close"]) if i >= 0 else None      # 首根 K 线之前没有现货：不拿前收 / 现价顶替
@@ -185,7 +191,9 @@ class MicroService:
         now = self.now_fn().timestamp()
         today = day == last_session_day(self.now_fn())
         got = self._chains.get(t)
-        spot_at = self._spot_at_fn(t, day, float(got[1]) if got and today and got[1] else None)
+        fb = (float(got[1]), got[2].timestamp()) if (got and today and got[1] and got[2] is not None
+                                                     and got[2].astimezone(ET).date().isoformat() == day) else None
+        spot_at = self._spot_at_fn(t, day, fb)
         first = book.done == 0
         pause = 0.004 if first else 0.0                            # 首次补算时让出 GIL，不和行情推送抢
         book.ingest(self.store, pause=pause)
@@ -204,7 +212,9 @@ class MicroService:
                "bid_telemetry": (book.last or {}).get("bid_telemetry"),
                "wing_events": sorted(book.wing.values(), key=lambda e: e["ts_ms"]), "turns": book.turns(),
                "frames": len(gens), "step_s": 30, "state_counts": dict(book.states), "gex_missing_steps": book.no_gex,
-               "spot_series": "kline_1m" if self.klines else "constant", "safety": "OBSERVATION_ONLY"}
+               "spot_series": "kline_1m" if self.klines else "chain_spot_causal",
+               # 库里只有终版、按 occurred_at 分帧，无到达时间 / 版本：历史回放不冒充到达时间可见性（审计 P0-06）
+               "replay_mode": "live_incremental" if today else "event_time_final", "safety": "OBSERVATION_ONLY"}
         if t not in INDEX_TICKERS:
             rows = [{"right": e["right"], "side": f"at_{e['side']}", "premium_usd": e["premium"]}
                     for g in gens for e in g["events"] if e["side"]]
@@ -212,18 +222,22 @@ class MicroService:
             out["call_split"] = self._call_split(rows, gens, t, ts1, live=today, flex_fn=(lambda: micro(ts1, "up")) if eng is not None else None)
         return out
 
-    def _live_gex(self, t: str) -> tuple[float, list[float]] | None:
-        """最新曝光帧的净 GEX 与 Top-3 节点（0DTE 优先、订单流口径优先）。"""
+    def _live_gex(self, t: str) -> dict | None:
+        """最新曝光帧的 0DTE 净 GEX、Top-3 节点、Call/Put 墙与来源时刻（订单流口径优先）。
+        只用 0DTE：不退到全到期（二者符号可能相反，审计 P0-05）；无来源时刻 → None。"""
+        from app.services.pulse_book import levels_from_profile
         f = self.expo.latest_frame(t) if self.expo else None
-        scopes = (f or {}).get("scopes") or {}
-        sc = next((x for x in (scopes.get("0dte"), scopes.get("all")) if x and x.get("status") == "ok"), None)
-        if sc is None:
+        sc = ((f or {}).get("scopes") or {}).get("0dte")
+        if not f or f.get("ts") is None or not sc or sc.get("status") != "ok":
             return None
         data = sc["data"].get("orderflow") if sc["data"].get("orderflow") is not None else sc["data"].get("naive:oi")
         if data is None:
             return None
         g = data[_GEX_IDX]
-        return float(g.sum()), [float(sc["strikes"][i]) for i in np.argsort(-np.abs(g))[:3]]
+        ks = [float(k) for k in sc["strikes"]]
+        cw, pw = levels_from_profile(ks, [float(x) for x in g], float(f["spot"])) if f.get("spot") else (None, None)
+        return {"ts": float(f["ts"]), "net": float(g.sum()), "nodes": [ks[i] for i in np.argsort(-np.abs(g))[:3]],
+                "call_wall": cw, "put_wall": pw}
 
     def _atm_iv_change(self, t: str, t0: float, t1: float) -> float | None:
         """窗口 [t0,t1] 内本地 ATM IV 序列（analytics._iv_hist，优先 0DTE，否则近月/30d 参考）的末值-首值；不足两点 → None。"""

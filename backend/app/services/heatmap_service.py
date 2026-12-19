@@ -395,7 +395,7 @@ class HeatmapService:
         self._column(t, d, b)
         p = self._day_dir(t, d.day)
         job = (p / f"{idx:03d}.tmp", p / f"{idx:03d}.npz",
-               dict(head=np.array([idx, b.spot, b.has_orderflow, b.rebuilt], dtype=float),
+               dict(head=np.array([idx, b.spot, b.has_orderflow, b.rebuilt, float(frame.get("ts") or np.nan)], dtype=float),  # [4]=来源时刻
                     strike=b.strike, is_call=b.is_call, iv=b.iv, rem=b.rem, Q=b.Q, surf=b.surf, surf_i=b.surf_i))
         if self._io is not None:
             self._io.put(job)                                   # 压缩落盘交给 IO 线程；内存里的 Book 已可用

@@ -191,11 +191,13 @@ def test_gate1_fast_window_is_strict_60s_on_10s_frames():
     assert f["fast_net_60s"] == pytest.approx(60_000)
 
 
-def test_gate1_fast_window_scales_to_60s_when_span_over_65s():
+def test_gate1_fast_window_scales_to_60s_only_when_span_over_90s():
     # 30 秒帧：锚帧恰为 t−60s，不折算 → 2 笔
     assert _fast_net(30)["fast_net_60s"] == pytest.approx(20_000)
-    # 80 秒帧：最近锚帧 t−80s（跨度 80 > 65）→ 1 笔按 60/80 折算
-    assert _fast_net(80, n=6)["fast_net_60s"] == pytest.approx(10_000 * 60 / 80)
+    # 80 秒帧：跨度 80 ≤ 90 → 不折算（审计 P1-03：旧阈值 65s 会折成 $7.5k）
+    assert _fast_net(80, n=6)["fast_net_60s"] == pytest.approx(10_000)
+    # 95 秒帧：跨度 95 > 90 → 1 笔按 60/95 折算
+    assert _fast_net(95, n=6)["fast_net_60s"] == pytest.approx(10_000 * 60 / 95)
     # 帧间隔 45s：t−45s 比 t−90s 更接近 t−60s，跨度 45 不折算 → 1 笔
     assert _fast_net(45, n=8)["fast_net_60s"] == pytest.approx(10_000)
 
@@ -219,14 +221,14 @@ def _td_run(move=10.0, ctx_pts=None, net=1e6, flow=bull_flow, gex=5e8):
 TD_GOOD = [(120, 6980), (90, 6995), (60, 7005), (44, 7012), (38, 7009), (30, 7006), (20, 7008), (12, 7009), (0, 7010)]
 
 
-def test_trend_day_pullback_waives_call_chase_and_ignites():
-    base = _td_run()                                   # 无上下文：照旧被追涨拦截
+def test_trend_day_pullback_is_telemetry_only_call_chase_still_blocks():
+    """审计 P0-03：回踩信息只读遥测，不再取消 Call 追高硬抑制。"""
+    base = _td_run()                                   # 无上下文：被追涨拦截
     assert base["state"] == "TREND_WATCH" and base["scores"]["C"] >= 70 and base["margin"] >= 25 and base["aligned_gates"] >= 3, base
     r = _td_run(ctx_pts=TD_GOOD)
-    assert r["state"] == "TREND_IGNITION" and r["direction"] == "up", r.get("trigger")
-    assert r["trend_day_pullback_waiver"] is True and "call_chase" not in r["trigger"]["blockers"]
-    ev = FlowEventTracker()
-    assert ev.offer(1_000, r)["trend_day_pullback_waiver"] is True
+    assert r["state"] == "TREND_WATCH" and r["reason"] == "overextended_call_chase_suppressed"
+    assert r["trend_day_pullback_eligible"] is True and "call_chase" in r["trigger"]["blockers"]
+    assert "trend_day_pullback_waiver" not in r
 
 
 @pytest.mark.parametrize("name,pts,net,move", [
@@ -240,12 +242,12 @@ def test_trend_day_pullback_waives_call_chase_and_ignites():
 def test_trend_day_waiver_not_applied(name, pts, net, move):
     r = _td_run(move=move, ctx_pts=pts, net=net)
     assert r["state"] != "TREND_IGNITION", name
-    assert "trend_day_pullback_waiver" not in r, name
+    assert "trend_day_pullback_eligible" not in r, name
 
 
 def test_trend_day_waiver_needs_quality():
     r = _td_run(ctx_pts=TD_GOOD, flow=lambda i, ts, spot: [ev(ts, "C", "ask", 8_000, round(spot / 5) * 5, 5)])   # 低分
-    assert r["scores"]["C"] < 70 and r["state"] != "TREND_IGNITION" and "trend_day_pullback_waiver" not in r
+    assert r["scores"]["C"] < 70 and r["state"] != "TREND_IGNITION" and "trend_day_pullback_eligible" not in r
 
 
 def test_trend_day_check_is_causal():

@@ -4,7 +4,8 @@
 输入 generations = 按时间升序的快照帧：
     {"ts": 秒, "spot": float, "events": [本帧新增成交 {"ts","right":"C"|"P","side":"ask"|"bid"|None,
                                           "premium": $, "contracts": n, "strike": K, "sweep": bool}]}
-analytics = {"net_gex": 美元/1%（<0 即负 Gamma）, "full_tape_active": bool, "mins_to_close": float,
+analytics = {"net_gex": 美元/1%（<0 即负 Gamma）, "gamma_state": "unknown"|"non_negative"|"negative"（缺省按 net_gex 推断，
+             缺 net_gex = unknown，绝不当作非负）, "full_tape_active": bool, "mins_to_close": float,
              "top_nodes": [Top-3 GEX 行权价], "call_wall"/"put_wall": 可选, "micro": 可选 Liq/Flex 共振查询结果,
              "pt_scale": 点数门槛缩放系数，缺省 1（见 pt_scale()）}
 
@@ -16,7 +17,7 @@ from dataclasses import dataclass
 
 WARMUP_S = 60.0
 FAST_WINDOW_S, FAST_TOL_S, FAST_MAX_SPAN_S = 60.0, 35.0, 90.0
-FAST_SCALE_ABOVE_S = 65.0        # 锚帧跨度超过它才按 60/span 折算（2026-12-17 起严格 60 秒；此前 10 秒帧取到 90s 却不折算，虚高约 1.5 倍）
+FAST_SCALE_ABOVE_S = FAST_MAX_SPAN_S   # 锚帧跨度 > 90s 才按 60/span 折算（1.txt 第 21–26 行；审计 P1-03 改回 90s）
 FAST_BAND, ATM_BAND, WIDE_BAND = 0.006, 0.004, 0.010
 PULSE_BUCKET_MS = 300_000
 TAIL_MINUTES = 60.0
@@ -33,9 +34,9 @@ NODE_PT, CAUTION_CALL_PT = 5.0, 7.0
 PT_REF = 6000.0                  # 点数门槛的标定价位：其他标的按 现货 / 6000 缩放成等价百分比
 SPX_FAMILY = ("SPX", "SPXW")     # 保持原绝对点数
 MAX_LOG, MAX_MARKERS = 50, 400
-# 单边上涨日回踩再点火（2026-12-17）：命中 call_chase 时，若 A（单边上涨日）+ B（有效回踩蓄势）同时成立且点火质量达标，取消追涨拦截。
-# 点数门槛同样乘 pt_scale；只用评估时刻及之前的数据。
-TREND_DAY_WAIVER = True          # 总开关（回归对照用）
+# 单边上涨日回踩（2026-12-17）：只作只读遥测（trend_day_pullback_eligible），**不再取消 Call 追高硬抑制**（审计 P0-03：
+# 1.txt 第 58–61 行规定 Call 位移 ≥10pt 一律拦截、≥9pt 且非负 Gamma 或尾盘也拦截）。点数门槛乘 pt_scale；只用评估时刻及之前的数据。
+TREND_DAY_WAIVER = False         # 保留常量供回归对照；状态机不读取
 TD_RISE_PT, TD_POS_MIN = 15.0, 0.70
 TD_PULLBACK_PT, TD_PB_FROM_S, TD_PB_TO_S = 4.0, 600.0, 2700.0   # 10–45 分钟前的回踩 ≥ 4pt
 TD_SCORE, TD_ALIGNED, TD_MARGIN, TD_MOVE_CAP_PT = 70, 3, 25, 22.0
@@ -87,6 +88,17 @@ def _ratio(evs) -> tuple[float, float, float]:
     return net, cls, (net / cls if cls > 0 else 0.0)
 
 
+def gamma_state(a: dict) -> str:
+    """Gamma 三态：显式 gamma_state 优先；否则 net_gex 缺失 = unknown，<0 = negative，其余 non_negative。"""
+    st = a.get("gamma_state")
+    if st in ("unknown", "non_negative", "negative"):
+        return st
+    g = a.get("net_gex")
+    if g is None:
+        return "unknown"
+    return "negative" if g < 0 else "non_negative"
+
+
 def _aligned(v: float, side: str) -> float:
     return max(v if side == "C" else -v, 0.0)
 
@@ -101,9 +113,12 @@ def _fast(gens, t, spot):
     net, cls, ratio = _ratio(evs)
     scale = FAST_WINDOW_S / span if span > FAST_SCALE_ABOVE_S else 1.0
     rate60 = sum(float(e.get("contracts") or 0) for e in evs) * scale / FAST_WINDOW_S
-    rate5m = sum(float(e.get("contracts") or 0) for e in _events(gens, t - 360, t - FAST_WINDOW_S, spot, FAST_BAND)) / 300.0
-    accel = rate60 / rate5m if rate5m > 0 else (2.0 if rate60 > 0 else 0.0)
-    return {"fast_net_60s": net * scale, "fast_ratio": ratio, "vol_accel": accel}
+    # 基线紧接快窗之前、不与之相交：(t−span−300, t−span]；覆盖不足或为 0 → 加速项未就绪（None，不给分）
+    b_hi = t - span
+    covered = gens[0]["ts"] <= b_hi - 300 + 10.0
+    rate5m = sum(float(e.get("contracts") or 0) for e in _events(gens, b_hi - 300, b_hi, spot, FAST_BAND)) / 300.0
+    accel = rate60 / rate5m if covered and rate5m > 0 else None
+    return {"fast_net_60s": net * scale, "fast_ratio": ratio, "vol_accel": accel, "fast_span_s": span}
 
 
 def _gate1(fast, side, full):
@@ -111,7 +126,7 @@ def _gate1(fast, side, full):
     full_r = _p("g1_ratio_full", full)
     pts = min(16, round(min(a_ratio, full_r) / full_r * 16))
     amt = 8 if a_net >= 150_000 else 5 if a_net >= 60_000 else 3 if a_net >= 20_000 else 1 if a_net > 0 else 0
-    acc = 6 if accel >= 1.5 else 4 if accel >= 1.15 else 2 if accel >= 0.9 else 0
+    acc = 0 if accel is None else 6 if accel >= 1.5 else 4 if accel >= 1.15 else 2 if accel >= 0.9 else 0
     return (pts + amt + acc) if a_ratio > 0 else 0
 
 
@@ -122,7 +137,16 @@ def _ratio_at(gens, t, spot):
 def _gate2(r_now, d3, side, full, tail):
     cap = STATIC_CAP_TAIL if tail else STATIC_CAP_NORMAL
     full_r, full_d = _p("g2_ratio_full", full), _p("g2_d3m_full", full)
-    return min(25, min(cap, round(_aligned(r_now, side) / full_r * cap)) + min(D3M_CAP, round(_aligned(d3, side) / full_d * D3M_CAP)))
+    d3_pts = 0 if d3 is None else min(D3M_CAP, round(_aligned(d3, side) / full_d * D3M_CAP))      # 历史未观测：不授予拐点分
+    return min(25, min(cap, round(_aligned(r_now, side) / full_r * cap)) + d3_pts)
+
+
+def _ratio_hist(gens, t, lag=180.0):
+    """ratio_5m(t − lag)：用 <= t − lag 的最后现货作 ATM 中心；没有该时点现货（早于开盘 / 缺历史）→ None（区分未观测与 0）。"""
+    hist = [g for g in gens if g["ts"] <= t - lag and g.get("spot")]
+    if not hist:
+        return None
+    return _ratio_at(gens, t - lag, hist[-1]["spot"])
 
 
 def _band_imb(gens, t, spot) -> float:
@@ -145,7 +169,8 @@ def _near_level(spot, a) -> bool:
 
 def _bid_telemetry(gens, t, spot, fast_net, a, bounce_up, scale) -> dict:
     """非对称 Bid 卖单遥测（3m）。封顶 / 托底成立条件（三选一）：
-    卖 > 1.2×买 且差额 ≥ $120k；Bid 扫单 ≥ 2 档；Bid 扫单 ≥ 1 档且贴近墙 / 节点。"""
+    卖 > 1.2×买 且差额 ≥ $120k；Bid 扫单 ≥ 2 档；Bid 扫单 ≥ 1 档且「现货贴近墙 / 节点，且该扫单行权价距该墙 / 节点 ≤ 5pt」。
+    Gamma 三态：只有可靠非负才免 Put Bid 反弹校验；unknown / negative 都要求 bounce ≥ 1.5pt。"""
     d3 = {"C": [0.0, 0.0], "P": [0.0, 0.0]}                       # right → [主动买, 主动卖] 权利金
     sw: dict[str, set] = {"C": set(), "P": set()}
     for e in _events(gens, t - 180, t, spot, WIDE_BAND):
@@ -156,17 +181,23 @@ def _bid_telemetry(gens, t, spot, fast_net, a, bounce_up, scale) -> dict:
         if sd == "bid" and e.get("sweep"):
             sw[r].add(float(e["strike"]))
     near = _near_level(spot, a)
+    lv = [k for k in (*(a.get("top_nodes") or ()), *(a[w] for w in ("call_wall", "put_wall") if a.get(w) is not None))
+          if abs(spot - k) / spot <= NEAR_NODE]
+
+    def near_sweep(r):
+        return any(abs(k - L) <= NODE_PT * scale for k in sw[r] for L in lv)
 
     def heavy(r):
         buy, sell = d3[r]
-        return bool((sell > BID_RATIO * buy and sell - buy >= BID_MIN_DIFF) or len(sw[r]) >= 2 or (near and len(sw[r]) >= 1))
+        return bool((sell > BID_RATIO * buy and sell - buy >= BID_MIN_DIFF) or len(sw[r]) >= 2 or (near and near_sweep(r)))
     cap, floor = heavy("C"), heavy("P")
-    short_gamma = (a.get("net_gex") or 0.0) < 0
+    gst = gamma_state(a)
     return {"d3_call_buy": d3["C"][0], "d3_call_sell": d3["C"][1], "d3_put_buy": d3["P"][0], "d3_put_sell": d3["P"][1],
             "call_bid_sweeps": len(sw["C"]), "put_bid_sweeps": len(sw["P"]), "near_level": near,
             "call_bid_cap": cap, "put_bid_floor": floor,
             "bear_bid_ask_confirm": bool(cap and (d3["P"][0] > 0 or fast_net < 0)),
-            "bull_bid_safe": bool(floor and d3["C"][0] > 0 and fast_net > 0 and (not short_gamma or bounce_up >= BOUNCE_MIN * scale))}
+            "gamma_state": gst,
+            "bull_bid_safe": bool(floor and d3["C"][0] > 0 and fast_net > 0 and (gst == "non_negative" or bounce_up >= BOUNCE_MIN * scale))}
 
 
 def _sweeps(gens, t, spot):
@@ -188,7 +219,7 @@ def _gate4(n, fast_ratio, bid, side, full, a, spot):
             score += 7
         if side == "C" and bid["bull_bid_safe"]:
             score += 6
-        if (a.get("net_gex") or 0.0) < 0:
+        if gamma_state(a) == "negative":
             score += 5
         if any(abs(spot - k) / spot <= NEAR_NODE for k in a.get("top_nodes") or ()) and abs(fast_ratio) >= _p("g4_near_node_ratio", full):
             score += 5
@@ -241,7 +272,8 @@ def calculate_flow_pulse(generations: list[dict], analytics: dict | None) -> dic
     full = bool(a.get("full_tape_active"))
     mins_to_close = a.get("mins_to_close")
     tail = mins_to_close is not None and mins_to_close <= TAIL_MINUTES
-    short_gamma = (a.get("net_gex") or 0.0) < 0
+    gst = gamma_state(a)
+    short_gamma = gst == "negative"
 
     anchor = next((s for ts, s in spot_series if ts >= t - 600), spot_series[0][1])
     move = spot - anchor
@@ -249,7 +281,8 @@ def calculate_flow_pulse(generations: list[dict], analytics: dict | None) -> dic
     sc = float(a.get("pt_scale") or 1.0)
     fast = _fast(gens, t, spot)
     r_now = _ratio_at(gens, t, spot)
-    d3m = r_now - _ratio_at(gens, t - 180, spot)
+    r_hist = _ratio_hist(gens, t)
+    d3m = None if r_hist is None else r_now - r_hist
     imb = _band_imb(gens, t, spot)
     sweeps = dict(zip("CP", _sweeps(gens, t, spot)))
     bounces = {"C": spot - min(last5), "P": max(last5) - spot}
@@ -271,16 +304,16 @@ def calculate_flow_pulse(generations: list[dict], analytics: dict | None) -> dic
                         if L[k] >= 0.4 * cap and L[k] > O[k])
     base = {"lead_side": lead, "lead_score": lead_score, "margin": margin, "aligned_gates": aligned_gates,
             "scores": scores, "gates": parts, "spot": spot, "spot_move_window": move, "short_gamma": short_gamma,
-            "tail_session": bool(tail), "full_tape_active": full, "params_basis": "SPX 0DTE 标定",
+            "tail_session": bool(tail), "full_tape_active": full, "params_basis": "SPX 0DTE 标定", "gamma_state": gst,
             "pt_scale": sc, "bid_telemetry": bid}
 
     counter = (lead == "C" and move <= -COUNTER_TREND_PT * sc) or (lead == "P" and move >= COUNTER_TREND_PT * sc)
     trend_aligned = (lead == "C" and move >= TREND_ALIGNED_PT * sc) or (lead == "P" and move <= -TREND_ALIGNED_PT * sc)
-    inflect_ok = L["signed_ratio_delta_3m"] * (1 if lead == "C" else -1) >= _p("inflect_min", full)
+    inflect_ok = L["signed_ratio_delta_3m"] is not None and L["signed_ratio_delta_3m"] * (1 if lead == "C" else -1) >= _p("inflect_min", full)
     fast_agrees = L["g1"] > 0 and _aligned(L["fast_ratio"], lead) > 0
 
     if counter:
-        fresh = O["g3"] > L["g3"] or L["g3"] <= 8 or abs(L["signed_ratio_delta_3m"]) >= 0.40
+        fresh = O["g3"] > L["g3"] or L["g3"] <= 8 or abs(L["signed_ratio_delta_3m"] or 0.0) >= 0.40
         bid_bonus = 8 if (lead == "P" and L["bear_bid_ask_confirm"]) else 6 if (lead == "C" and L["bull_bid_safe"]) else 0
         fast_rev_lead = L["g1"] + L["g2"] + L["g4"] + bid_bonus
         fast_rev_opp = O["g1"] + O["g2"] + O["g4"]
@@ -305,17 +338,14 @@ def calculate_flow_pulse(generations: list[dict], analytics: dict | None) -> dic
         return _result("NEUTRAL", **base)
 
     chase = lead == "C" and (move >= CHASE_PT * sc or (move >= CHASE_PT_SOFT * sc and (not short_gamma or tail)))
-    waiver = False
-    if chase and TREND_DAY_WAIVER and a.get("trend_ctx"):
+    if chase and a.get("trend_ctx"):          # 回踩信息只读遥测，不改 chase（审计 P0-03）
         td = trend_day_check(a["trend_ctx"], spot, t, sc)
-        waiver = bool(td["a"] and td["b"] and lead_score >= TD_SCORE and aligned_gates >= TD_ALIGNED
-                      and margin >= TD_MARGIN and move < TD_MOVE_CAP_PT * sc)
-        if waiver:
-            chase = False
-            base["trend_day_pullback_waiver"] = True
+        if td["a"] and td["b"] and lead_score >= TD_SCORE and aligned_gates >= TD_ALIGNED and margin >= TD_MARGIN \
+                and move < TD_MOVE_CAP_PT * sc:
+            base["trend_day_pullback_eligible"] = True
             base["trend_day"] = {k: td[k] for k in ("rise", "pos", "pullback")}
     breakdown_ok = lead != "P" or short_gamma or move <= BREAKDOWN_PT * sc
-    moving = trend_aligned or (short_gamma and L["vol_accel"] >= 1.15 and L["sweeps"] >= 2)
+    moving = trend_aligned or (short_gamma and (L["vol_accel"] or 0.0) >= 1.15 and L["sweeps"] >= 2)
     base["trigger"] = _trigger("ignition", lead_score, margin, IGN_SCORE, IGN_MARGIN, {
         "gates_lt_3": aligned_gates < 3, "call_chase": chase, "put_breakdown": not breakdown_ok, "move_short": not moving})
     ignition = lead_score >= IGN_SCORE and margin >= IGN_MARGIN and aligned_gates >= 3 and not chase and breakdown_ok and moving
@@ -367,8 +397,8 @@ class FlowEventTracker:
               "lead_score": res["lead_score"], "margin": res["margin"], "spot": res["spot"],
               "tier": res.get("resonance_tier"), "icon": res.get("resonance_icon", ""),
               "fast_pivot": bool(res.get("fast_pivot_reversal"))}
-        if res.get("trend_day_pullback_waiver"):
-            ev["trend_day_pullback_waiver"] = True
+        if res.get("trend_day_pullback_eligible"):
+            ev["trend_day_pullback_eligible"] = True
         g = (res.get("gates") or {}).get(res.get("lead_side"))
         if g:
             ev["gates"] = [g["g1"], g["g2"], g["g3"], g["g4"]]
@@ -388,13 +418,19 @@ def otm_wing_telemetry(generations: list[dict], analytics: dict | None = None) -
     a = analytics or {}
     if not generations or generations[-1]["ts"] - generations[0]["ts"] < WARMUP_S:
         return {"state": "WARMING", "safety": "OBSERVATION_ONLY"}
-    t, spot = generations[-1]["ts"], generations[-1]["spot"]
-    # (right, strike) → 首帧时刻 / 首帧权利金 / 近 5m 买卖 / 前 5m 买
+    t, spot = generations[-1]["ts"], generations[-1].get("spot")
+    if spot is None or not spot > 0:
+        return {"state": "NO_SPOT", "safety": "OBSERVATION_ONLY"}
+    # (到期, right, strike) → 首帧时刻 / 首帧权利金 / 近 5m 买卖 / 前 5m 买；先剔除 > t 的未来成交再算首帧
     book: dict[tuple, list[float]] = {}
     for g in generations:
+        if g["ts"] > t:
+            continue
         for e in g.get("events") or ():
             ts, p = e.get("ts", g["ts"]), float(e.get("premium") or 0)
-            c = book.setdefault((e.get("right"), float(e["strike"])), [g["ts"], 0.0, 0.0, 0.0, 0.0])
+            if ts > t:
+                continue
+            c = book.setdefault((e.get("expiry"), e.get("right"), float(e["strike"])), [g["ts"], 0.0, 0.0, 0.0, 0.0])
             if g["ts"] == c[0]:
                 c[1] += p
             if t - 300 < ts <= t:
@@ -404,23 +440,30 @@ def otm_wing_telemetry(generations: list[dict], analytics: dict | None = None) -
                 c[4] += p
     out = {"state": "OK", "safety": "OBSERVATION_ONLY", "bands": {}}
     for right in ("C", "P"):
-        for name, (lo, hi) in (("mid", MID_OTM), ("far", (MID_OTM[1], 1.0))):
+        # 归属边界按行权价固化：中虚值 [0.45%, 1.10%]（含 1.10%），远虚值 > 1.10%（严格）
+        b_lo, b_mid = spot * MID_OTM[0], spot * MID_OTM[1]
+        eps = 1e-9 * spot
+        for name in ("mid", "far"):
             buy = sell = prev = 0.0
-            for (r, k), (f_ts, f_prem, b5, s5, p5) in book.items():
-                dist = (k - spot if r == "C" else spot - k) / spot            # 只算虚值一侧
-                if r != right or not lo <= dist < hi:
+            for (_exp, r, k), (f_ts, f_prem, b5, s5, p5) in book.items():
+                d = k - spot if r == "C" else spot - k                         # 只算虚值一侧
+                inside = (b_lo - eps <= d <= b_mid + eps) if name == "mid" else d > b_mid + eps
+                if r != right or not inside:
                     continue
                 prev += p5
                 if f_ts > t - 300 and f_prem >= WING_ROTATION_USD:             # 新进入窗口的轮换合约
                     continue
                 buy, sell = buy + b5, sell + s5
-            mult = buy / prev if prev > 0 else None                            # 前 5m 为 0：无倍数可言，按放量处理
+            mult = buy / prev if prev > 0 else None
+            # 前 5m 为 0：没有可比基线，2.0x 不成立——单列 new_active，不报命中
             out["bands"][f"{right}_{name}"] = {"buy_5m": buy, "prev_buy_5m": prev, "mult": mult, "net_buy": buy - sell,
-                                              "hit": bool(buy >= WING_MULT * prev and buy >= WING_MIN_USD and buy - sell > 0)}
+                                              "baseline": "ok" if prev > 0 else "none",
+                                              "new_active": bool(prev <= 0 and buy >= WING_MIN_USD and buy - sell > 0),
+                                              "hit": bool(prev > 0 and buy >= WING_MULT * prev and buy >= WING_MIN_USD and buy - sell > 0)}
     b = out["bands"]
     spots = [g["spot"] for g in generations if g["ts"] >= t - 600 and g.get("spot")]
     falling = bool(spots) and spots[-1] < spots[0]
-    short_gamma = (a.get("net_gex") or 0.0) < 0
+    short_gamma = gamma_state(a) == "negative"
     out["rally_otm_confirm"] = b["C_mid"]["hit"] or b["C_far"]["hit"]
     out["selloff_neg_gex"] = bool((b["P_mid"]["hit"] or b["P_far"]["hit"]) and short_gamma)
     out["bottom_mid_otm_accum"] = bool(b["C_mid"]["hit"] and falling)

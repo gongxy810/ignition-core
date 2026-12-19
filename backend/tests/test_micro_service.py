@@ -41,6 +41,18 @@ class FakeKlines:
         return []
 
 
+class FlatKlines:
+    """常规盘每分钟一根 K 线（time = 分钟末美东挂钟秒），现货恒定：替代旧的「无 K 线回填链现货」。"""
+    def __init__(self, price=700.0):
+        self.price = price
+
+    def bars(self, t, day):
+        from datetime import timezone
+        d = date.fromisoformat(day)
+        base = datetime(d.year, d.month, d.day, 9, 30, tzinfo=timezone.utc).timestamp()
+        return [{"time": base + 60 * k, "close": self.price} for k in range(1, 391)]
+
+
 class FakeExpo:
     def __init__(self, frame):
         self.frame = frame
@@ -67,7 +79,7 @@ def test_pulse_warming_without_flow_and_never_raises():
 
 def test_pulse_reads_flow_rows_causally():
     rows = flow(NOW - timedelta(minutes=20), 20)
-    s = svc(rows)
+    s = svc(rows, klines=FlatKlines())
     s._chains["SPY"] = (None, 700.0, NOW)
     out = s.pulse_view("SPY")
     assert out["frames"] > 50 and out["pulse"]["state"] != "WARMING"
@@ -150,14 +162,17 @@ OPEN = datetime(2026, 12, 15, 9, 30, tzinfo=ET)
 
 def test_pulse_covers_whole_session_regardless_of_when_first_requested(monkeypatch):
     calls = _fire(monkeypatch)
-    s = svc(flow(OPEN, 90))
+    s = svc(flow(OPEN, 90), klines=FlatKlines())
     s._chains["SPY"] = (None, 700.0, NOW)
     out = s.pulse_view("SPY", wait_s=30)
     assert out["status"] == "ok" and out["day"] == "2026-12-15" and out["replay"] is False
     buckets = [m["ts_ms"] // 300_000 for m in out["markers"]]
     assert len(buckets) == len(set(buckets)) == 18                              # 09:30–11:00 每个 5 分钟桶一个，没人看也补齐
     assert all(last_ev <= ts for ts, last_ev, _ in calls if ts)                 # 每格只用当时已有的成交
-    assert all(a["full_tape_active"] is True and a["pt_scale"] == pytest.approx(700 / 6000) for _, _, a in calls)
+    assert all(a["full_tape_active"] is True for _, _, a in calls)
+    # 首根 K 线 09:31 之前没有现货（不回填未来现货，审计 P0-02）：有现货的格点才按现货缩放
+    assert all(a["pt_scale"] == pytest.approx(700 / 6000) for ts, _, a in calls if ts)
+    assert all(a["pt_scale"] == 1.0 for ts, _, a in calls if ts is None)
     n = len(calls)
     s.pulse_view("SPY", wait_s=30)
     assert len(calls) == n                                                      # 没有新格点 → 不重算
@@ -188,7 +203,7 @@ def test_pulse_replay_day_matches_live_result_and_is_cached():
 
 
 def test_pulse_tape_gap_requires_rewarm():
-    s = svc(flow(OPEN, 20) + flow(OPEN + timedelta(minutes=40), 20), now=OPEN + timedelta(minutes=45))
+    s = svc(flow(OPEN, 20) + flow(OPEN + timedelta(minutes=40), 20), now=OPEN + timedelta(minutes=45), klines=FlatKlines())
     s._chains["SPY"] = (None, 700.0, NOW)
     out = s.pulse_view("SPY", wait_s=30)
     assert out["pulse"]["state"] == "WARMING" and out["pulse"]["reason"] == "tape_gap"
@@ -241,8 +256,10 @@ def test_gex_history_is_causal(tmp_path):
     g = GexHistory(tmp_path, "SPX", "2026-12-15", .04, .012)
     g.refresh()
     assert g.at(g.t0 + 60) is None
-    assert g.at(g.t0 + 9 * 60)[0] > 0 and g.at(g.t0 + 9 * 60)[1][0] == 7000.0
-    assert g.at(g.t0 + 12 * 60)[0] < 0 and g.at(g.t0 + 60 * 60) is None            # 超过 30 分钟视为缺失
+    assert g.at(g.t0 + 9 * 60)["net"] > 0 and g.at(g.t0 + 9 * 60)["nodes"][0] == 7000.0
+    assert g.at(g.t0 + 12 * 60)["net"] < 0 and g.at(g.t0 + 60 * 60) is None        # 超过 30 分钟视为缺失
+    assert g.at(g.t0 + 5 * 60 + 30) is None                     # 旧归档无来源时间：分钟桶 5 只在 09:36 之后可用
+    assert g.at(g.t0 + 6 * 60)["verified"] is False
 
 
 def test_pulse_worker_error_is_reported_then_recovers(monkeypatch):
