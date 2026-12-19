@@ -72,7 +72,9 @@ def scen_put_exhaustion():                                              # 4 late
 def scen_floor_accum():                                                 # 5 rich_puts_floor_accum_bull
     te = T(13, 0)
     def f(o):
-        d = {"spot": 7012.0 if o >= 1700 else 7000.0, "put_flex_15d": 1.15, "call_flex_15d": 0.95,
+        # 低位区两次触底：首次 o∈[1700,1200)，离开到 7010（≥ 60s），再次回到 7000（审计 P0-5：连续停留不算重测）
+        spot = 7012.0 if o >= 1700 else 7000.0 if o >= 1200 else 7010.0 if o >= 1000 else 7000.0
+        d = {"spot": spot, "put_flex_15d": 1.15, "call_flex_15d": 0.95,
              "atm_iv": 0.160 if o >= 600 else 0.158}
         if o == 0:
             d.update(spot=7004.0, atm_iv=0.150)

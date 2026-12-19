@@ -193,8 +193,9 @@ class MicroService:
         eng = self.engines.get(t) if today else None
 
         def micro(ts, direction):
-            r = evaluate_microstructure_resonance(eng, ts, direction)
-            return r if now - ts <= 120 else {**r, "flex_crowded": False}   # 拥挤度取自最新帧，补算旧格点时不可用
+            # 拥挤度按 ts 因果取帧（engine.state_at），同一锁下读取信号与状态，杜绝补算读到格点之后的帧
+            with self._lock:
+                return evaluate_microstructure_resonance(eng, ts, direction)
         book.advance(now, spot_at, live_gex=(lambda: self._live_gex(t)) if today else None,
                      micro_fn=micro if eng is not None else None, pause=pause)
         gens = book.gens(book.done, spot_at)

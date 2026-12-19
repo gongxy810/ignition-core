@@ -115,13 +115,14 @@ def test_gap_guard_and_low_frequency_adaptation():
     slow = LiqFlexEngine()
     for i in range(15):                                                    # 60s 刷新：低频采样
         slow.feed(make_frame(t0 + 60 * i, 7000.0))
-    assert slow.low_freq() is True and slow.gap_limit() == pytest.approx(150.0)
+    # 审计 P0-1：低频不得放宽硬断档阈值（旧实现为 max(90, 2.5×中位) = 150s）
+    assert slow.low_freq() is True and slow.gap_limit() == pytest.approx(90.0)
 
 
 def test_resonance_query():
     eng = LiqFlexEngine()
     eng.signals.append({"name": "late_put_exhaustion_bull", "direction": "BULL", "ts": 1000.0})
-    eng.latest = {"bs_cp_z60": 1.7}
+    eng._states.append((1290.0, 1.7))                                   # 因果状态：拥挤度取 ts <= at_utc 的帧
     r = evaluate_microstructure_resonance(eng, 1300.0, "up")
     assert r["alignment"] == "aligned" and r["flex_crowded"] is True
     assert evaluate_microstructure_resonance(eng, 1300.0, "down")["alignment"] == "opposed"
