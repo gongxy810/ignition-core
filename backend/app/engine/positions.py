@@ -192,11 +192,18 @@ def dealer_positions(chain: Chain, state: DayPositions | None, *, today: date) -
     """
     n = len(chain)
     sign = np.where(chain.is_call, 1.0, -1.0)
-    oi = np.nan_to_num(chain.oi)
+    oi = np.asarray(chain.oi, dtype=float)
+    if not np.all(np.isfinite(oi)) or np.any(oi < 0):
+        # 不再 nan_to_num：NaN→0 会伪装零风险、Inf→float64 最大值会溢出、负 OI 翻转符号。上游 preprocess 应已剔除。
+        raise ValueError("dealer_positions: OI 含 NaN/Inf 或负值，请先经 preprocess 清洗")
+    raw_vol = np.asarray(chain.volume, dtype=float)
+    if np.any(np.isinf(raw_vol)) or np.any(np.nan_to_num(raw_vol, nan=0.0) < 0):
+        raise ValueError("dealer_positions: volume 含 Inf 或负值")
     is0 = np.array([e == today for e in chain.expiry], dtype=bool)
-    vol = np.nan_to_num(chain.volume).copy()
+    vol = np.where(np.isfinite(raw_vol), raw_vol, 0.0)          # 缺失成交量 → 0，并单独计数
+    volume_missing = int((~np.isfinite(raw_vol)).sum())
     out = {"is_0dte": is0, "naive:oi": sign * oi, "naive:synthetic_oi": None, "orderflow": None,
-           "calibrated": 0, "naive_init": n}
+           "calibrated": 0, "naive_init": n, "volume_missing": volume_missing}
     if state is not None:
         agg = state.by_key()
         groups: dict[Key, list[int]] = {}

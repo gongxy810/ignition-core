@@ -107,10 +107,15 @@ def preprocess(chain: Chain, S: float, *, zero_dte_only: bool = False, today: da
         far = far | (np.abs(chain.strike / S - 1.0) > ZERO_DTE_BAND)
     else:
         is0 = np.ones(n, dtype=bool)
-    no_iv = ~(np.nan_to_num(chain.iv, nan=0.0) > 0)
-    keep = is0 & ~bid0 & ~far & ~no_iv
+    no_iv = ~(np.nan_to_num(chain.iv, nan=0.0) > 0) | ~np.isfinite(chain.iv)
+    oi = np.asarray(chain.oi, dtype=float)
+    vol = np.asarray(chain.volume, dtype=float)
+    # OI 必须有限且 ≥ 0（合法 0 保留为零暴露）；volume 允许缺失（NaN），但 ±Inf / 负值拒绝
+    bad_oi = ~np.isfinite(oi) | (np.nan_to_num(oi, nan=-1.0) < 0) | np.isinf(vol) | (np.nan_to_num(vol, nan=0.0) < 0)
+    keep = is0 & ~bid0 & ~far & ~no_iv & ~bad_oi
     stats = {"input": n, "dropped_bid0": int((is0 & bid0).sum()), "dropped_moneyness": int((is0 & ~bid0 & far).sum()),
-             "dropped_no_iv": int((is0 & ~bid0 & ~far & no_iv).sum()), "kept": int(keep.sum())}
+             "dropped_no_iv": int((is0 & ~bid0 & ~far & no_iv).sum()),
+             "dropped_bad_oi": int((is0 & ~bid0 & ~far & ~no_iv & bad_oi).sum()), "kept": int(keep.sum())}
     return chain.take(keep), stats
 
 

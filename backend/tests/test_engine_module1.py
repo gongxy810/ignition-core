@@ -78,7 +78,7 @@ def test_preprocess_counts():
     c.bid[2] = 0
     c.iv[3] = 0
     clean, st = ex.preprocess(c, 100.0)
-    assert st == {"input": 4, "dropped_bid0": 1, "dropped_moneyness": 1, "dropped_no_iv": 1, "kept": 1}
+    assert st == {"input": 4, "dropped_bid0": 1, "dropped_moneyness": 1, "dropped_no_iv": 1, "dropped_bad_oi": 0, "kept": 1}
     assert list(clean.strike) == [100]
 
 

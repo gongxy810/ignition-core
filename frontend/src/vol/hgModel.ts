@@ -5,13 +5,16 @@ import type { PulseResp } from '../flow/microModel';
 export type Convention = 'street_oi' | 'customer_long_0dte';
 export interface ConvBlock {
   net_gex_1pct: number; vanna_shares_per_vol_pt: number; charm_shares_per_day: number;
-  gamma_demand_usd: number; vanna_demand_usd: number; charm_demand_usd: number; total_3factor_demand_usd: number;
+  gamma_demand_usd: number | null; vanna_demand_usd: number | null; charm_demand_usd: number; total_3factor_demand_usd: number | null;
 }
 export interface HgreeksResp {
   ticker: string; status: string; expiry?: string; spot?: number; safety?: string;
   baseline?: { baseline_mode: string | null; days?: number; need?: number; status?: string } | null;
   low_freq_sampling?: boolean;
-  three_factor?: { status: string; conventions?: Partial<Record<Convention, ConvBlock>> };
+  three_factor?: {
+    status: string; conventions?: Partial<Record<Convention, ConvBlock>>;
+    input_mode?: 'observed_5m' | 'manual'; missing?: string[]; complete?: boolean;
+  };
   speed_cliff?: { status: string; speed_cliff_strike?: number; speed_usd_per_pt?: number };
   zomma_flip?: { status: string; zero_gamma_f0?: number | null; zero_gamma_f1?: number | null; zomma_flip_shift_per_vol_pt?: number | null };
   rnd?: { status: string; walls_source?: string | null };
@@ -29,6 +32,19 @@ export function charmDual(h: HgreeksResp | null | undefined): CharmView {
   return { street, customer, diverge, text };
 }
 export const fmtCharm = (v: number | null) => (v == null ? '—' : fmtUsdK(v, true));
+
+export interface ThreeFactorView { gamma: string; vanna: string; total: string; missing: string[]; title: string }
+const MISSING_LABEL: Record<string, string> = { delta_spot_pct_5m: '5 分钟现货变动', delta_iv_pts_5m: '5 分钟 IV 变动' };
+const fmtUsdOrDash = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? fmtUsdK(x, true) : '—');
+/** 三因子 5m（街口径 OI）：null / 非有限 → —；缺失项写入 title 提示，绝不显示 NaN。 */
+export function threeFactorView(h: HgreeksResp | null | undefined): ThreeFactorView {
+  const tf = h?.three_factor; const c = tf?.conventions?.street_oi;
+  const missing = tf?.missing ?? [];
+  const nulls = c ? (['gamma_demand_usd', 'vanna_demand_usd', 'total_3factor_demand_usd'] as const).filter((k) => !(typeof c[k] === 'number' && Number.isFinite(c[k]))) : [];
+  const title = missing.length ? `历史快照不足，缺：${missing.map((m) => MISSING_LABEL[m] ?? m).join('、')}（对应需求与合计显示 —）`
+    : nulls.length ? '部分需求不可用，显示 —' : tf?.input_mode === 'manual' ? '手动情景输入' : '同期限 5 分钟实际变动';
+  return { gamma: fmtUsdOrDash(c?.gamma_demand_usd), vanna: fmtUsdOrDash(c?.vanna_demand_usd), total: fmtUsdOrDash(c?.total_3factor_demand_usd), missing, title };
+}
 
 export const speedCliffText = (h: HgreeksResp | null | undefined): string => {
   const s = h?.speed_cliff;

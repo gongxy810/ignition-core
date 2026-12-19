@@ -14,7 +14,7 @@ import queue
 import sqlite3
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import date, datetime
 
 import numpy as np
@@ -35,6 +35,10 @@ PULSE_WAIT_S = 2.0              # 请求最多等多久；没算完先返回进�
 PULSE_BOOKS = 24                # 内存里最多保留的（标的 × 日）账本数
 INDEX_TICKERS = {"SPX", "SPXW", "NDX", "RUT", "VIX", "XSP"}
 _GEX_IDX = METRICS.index("gex_usd_1pct")
+LOOKBACK_5M_S = 300.0           # 三因子实际变动的回看窗口
+LOOKBACK_TOL_S = (240.0, 420.0)  # 可接受的历史样本年龄区间（秒）
+OBS_KEEP_S = 30 * 60
+WALL_CONVENTION = "street_oi"   # 墙体 profile 与情景推演同一持仓约定
 
 
 def _atm_iv_of(rows, spot):
@@ -61,11 +65,16 @@ class MicroService:
         self._last_feed: dict[str, float] = {}
         self._lock = threading.Lock()
         self.errors: dict[str, str] = {}
+        self._obs: dict[tuple[str, date], deque] = {}   # (ticker, expiry) -> deque[(ts, spot, atm_iv)]
         self.iv_hist_fn = None   # t -> [{ts, atm_0dte, atm_ref}]，由 main 注入 analytics._iv_hist（只读）
 
     # ---------------- Liq / Flex ----------------
     async def on_chain(self, ticker, chain, spot, lv, now) -> None:
         self._chains[ticker] = (chain, spot, now)
+        try:
+            self._record_obs(ticker, chain, spot, now)
+        except Exception as e:  # noqa: BLE001 — 观察性记录，失败不影响主链
+            self.errors[f"obs:{ticker}"] = f"{type(e).__name__}: {e}"
         if now.timestamp() - self._last_feed.get(ticker, 0.0) < self.MIN_FEED_GAP_S:
             return
         self._last_feed[ticker] = now.timestamp()
@@ -257,20 +266,20 @@ class MicroService:
             return {"strike_profile": []}
         return {"strike_profile": [{"strike": float(k), "gex": float(g)} for k, g in zip(sc["strikes"], data[_GEX_IDX])]}
 
-    # ---------------- 高阶 Greeks ----------------
-    def hgreeks_view(self, t: str, *, delta_spot_pct_5m: float = 0.0, delta_iv_pts_5m: float = 0.0) -> dict:
-        now = self.now_fn()
-        f = self.expo.latest_frame(t) if self.expo else None
-        inputs = (f or {}).get("inputs") or {}
-        chain = inputs.get("clean")
-        if chain is None or not len(chain):
-            return {"ticker": t, "status": "no_data", "safety": H.SAFETY}
-        spot = float(f["spot"])
-        today = now.astimezone(ET).date()
+    # ---------------- 同期限切片 / 墙体 profile / 5 分钟观测 ----------------
+    @staticmethod
+    def _pick_expiry(chain, now, expiry=None):
         exps = sorted(set(chain.expiry))
-        exp = today if today in exps else exps[0]
-        tau = tau_years(exp, now, annual_minutes(t))
-        r, q = float(f.get("r") or 0.0), float(f.get("q") or 0.0)
+        if expiry is not None:
+            if isinstance(expiry, str):
+                expiry = date.fromisoformat(expiry[:10])
+            return expiry if expiry in exps else None
+        today = now.astimezone(ET).date()
+        return today if today in exps else exps[0]
+
+    @staticmethod
+    def _slice_rows(chain, exp) -> list[dict]:
+        """单到期日 rows，按 (right, strike) 去重归并（严格递增，杜绝重复行权价除零）。"""
         rows = []
         for i in range(len(chain)):
             if chain.expiry[i] != exp:
@@ -279,21 +288,117 @@ class MicroService:
             rows.append({"right": "C" if chain.is_call[i] else "P", "strike": float(chain.strike[i]), "iv": float(chain.iv[i]),
                          "bid": b, "ask": a_, "mid": (a_ + b) / 2 if np.isfinite(a_ + b) else None, "oi": float(chain.oi[i]),
                          "volume": float(chain.volume[i])})
-        profile = []
-        sc = ((f.get("scopes") or {}).get("all") or {})
-        if sc.get("status") == "ok":
-            data = sc["data"].get("orderflow") if sc["data"].get("orderflow") is not None else sc["data"].get("naive:oi")
-            if data is not None:
-                profile = [{"strike": float(k), "gex": float(g)} for k, g in zip(sc["strikes"], data[_GEX_IDX])]
+        return H.dedupe_rows(rows)
+
+    @staticmethod
+    def _slice_profile(rows, spot, tau, r, q, convention=WALL_CONVENTION) -> list[dict]:
+        """同一到期日切片、同一持仓约定的单执行价 GEX（USD/1%），供 RND 分墙。"""
+        sel = H._select(rows, spot, tau)
+        if not sel:
+            return []
+        K, iv = H._arr(sel, "strike"), H._arr(sel, "iv")
+        call = np.array([x["right"] == "C" for x in sel])
+        g = H.bsm_greeks(spot, K, iv, tau, call, r, q)["gamma"]
+        usd = H._book(sel, convention) * H.M * g * spot * spot * 0.01
+        by_k: dict[float, float] = {}
+        for k, v in zip(K, usd):
+            by_k[float(k)] = by_k.get(float(k), 0.0) + float(v)
+        return [{"strike": k, "gex": by_k[k]} for k in sorted(by_k)]
+
+    def _record_obs(self, t, chain, spot, now) -> None:
+        if chain is None or not spot or not len(chain):
+            return
+        spot = float(spot)
+        if not (np.isfinite(spot) and spot > 0):
+            return
+        exp = self._pick_expiry(chain, now)
+        atm = _atm_iv_of([{"strike": float(chain.strike[i]), "iv": float(chain.iv[i])} for i in range(len(chain))
+                          if chain.expiry[i] == exp and np.isfinite(chain.iv[i])], spot)
+        self._push_obs(t, exp, now.timestamp(), spot, atm)
+
+    def _push_obs(self, t, exp, ts, spot, atm_iv) -> None:
+        dq = self._obs.setdefault((t, exp), deque())
+        if dq and ts <= dq[-1][0]:
+            return
+        dq.append((float(ts), float(spot), None if atm_iv is None else float(atm_iv)))
+        while dq and ts - dq[0][0] > OBS_KEEP_S:
+            dq.popleft()
+
+    def _observed_5m(self, t, exp, ts, spot, atm_iv) -> dict:
+        """同期限过去 5 分钟快照 → 实际 Δspot%、ΔIV pts；样本不足 → 对应项 None。"""
+        lo, hi = LOOKBACK_TOL_S
+        cands = [o for o in self._obs.get((t, exp), ()) if lo <= ts - o[0] <= hi]
+        if not cands:
+            return {"delta_spot_pct_5m": None, "delta_iv_pts_5m": None, "ref_ts": None}
+        ref = min(cands, key=lambda o: abs(ts - o[0] - LOOKBACK_5M_S))
+        d_spot = (spot / ref[1] - 1.0) * 100.0 if ref[1] > 0 else None
+        d_iv = (atm_iv - ref[2]) * 100.0 if atm_iv is not None and ref[2] is not None else None
+        return {"delta_spot_pct_5m": d_spot, "delta_iv_pts_5m": d_iv, "ref_ts": ref[0]}
+
+    def wall_inputs(self, t: str, expiry=None) -> dict:
+        """/api/vol/rnd 复用：与 hgreeks 同口径——锁定同一 expiry 切片、同一持仓约定（street_oi）的单执行价 GEX。"""
+        f = self.expo.latest_frame(t) if self.expo else None
+        chain = ((f or {}).get("inputs") or {}).get("clean")
+        if not f or chain is None or not len(chain):
+            return {"strike_profile": []}
+        now = self.now_fn()
+        exp = self._pick_expiry(chain, now, expiry)
+        if exp is None:
+            return {"strike_profile": [], "expiry": str(expiry), "detail": "该到期日不在最新链中"}
+        spot = float(f["spot"])
+        tau = tau_years(exp, now, annual_minutes(t))
+        r, q = float(f.get("r") or 0.0), float(f.get("q") or 0.0)
+        return {"strike_profile": self._slice_profile(self._slice_rows(chain, exp), spot, tau, r, q),
+                "expiry": exp.isoformat(), "convention": WALL_CONVENTION}
+
+    # ---------------- 高阶 Greeks ----------------
+    def hgreeks_view(self, t: str, *, delta_spot_pct_5m: float | None = None, delta_iv_pts_5m: float | None = None) -> dict:
+        """delta_* 均未传 → 默认从同期限 5 分钟前快照计算实际变动（input_mode=observed_5m）；
+        任一显式传入 → 手动情景（input_mode=manual）；历史不足 → 缺失项标出，对应需求置 None，不再静默按 0 计。"""
+        now = self.now_fn()
+        f = self.expo.latest_frame(t) if self.expo else None
+        inputs = (f or {}).get("inputs") or {}
+        chain = inputs.get("clean")
+        if chain is None or not len(chain):
+            return {"ticker": t, "status": "no_data", "safety": H.SAFETY}
+        spot = float(f["spot"])
+        today = now.astimezone(ET).date()
+        exp = self._pick_expiry(chain, now)
+        clock_mpy = annual_minutes(t)
+        tau = tau_years(exp, now, clock_mpy)
+        r, q = float(f.get("r") or 0.0), float(f.get("q") or 0.0)
+        rows = self._slice_rows(chain, exp)
+        profile = self._slice_profile(rows, spot, tau, r, q)
         atm_iv = _atm_iv_of(rows, spot)
+        ts = now.timestamp()
+        if delta_spot_pct_5m is not None or delta_iv_pts_5m is not None:
+            mode, obs = "manual", {"delta_spot_pct_5m": delta_spot_pct_5m, "delta_iv_pts_5m": delta_iv_pts_5m, "ref_ts": None}
+        else:
+            mode, obs = "observed_5m", self._observed_5m(t, exp, ts, spot, atm_iv)
+        self._push_obs(t, exp, ts, spot, atm_iv)
+        missing = [k for k in ("delta_spot_pct_5m", "delta_iv_pts_5m") if obs[k] is None and mode == "observed_5m"]
+        if mode == "manual":
+            obs = {**obs, "delta_spot_pct_5m": obs["delta_spot_pct_5m"] or 0.0, "delta_iv_pts_5m": obs["delta_iv_pts_5m"] or 0.0}
+        tf = H.three_factor_demand(rows, spot, tau, delta_spot_pct_5m=obs["delta_spot_pct_5m"] or 0.0,
+                                   delta_iv_pts_5m=obs["delta_iv_pts_5m"] or 0.0, r=r, q=q, clock_minutes_per_year=clock_mpy)
+        if tf.get("status") == "ok" and missing:
+            for c in tf["conventions"].values():
+                if "delta_spot_pct_5m" in missing:
+                    c["gamma_demand_usd"] = None
+                if "delta_iv_pts_5m" in missing:
+                    c["vanna_demand_usd"] = None
+                c["total_3factor_demand_usd"] = None
+        if tf.get("status") == "ok":
+            tf.update(input_mode=mode, inputs={"delta_spot_pct_5m": obs["delta_spot_pct_5m"], "delta_iv_pts_5m": obs["delta_iv_pts_5m"],
+                                               "ref_ts": obs["ref_ts"]}, missing=missing, complete=not missing)
         rnd = H.local_rnd(rows, spot, tau, strike_profile=profile, r=r, em_rails=H.em_rails_1sd(spot, atm_iv, tau))
         rnd_slim = {k: v for k, v in rnd.items() if k != "grid"}
         eng = self.engines.get(t)
         return {"ticker": t, "status": "ok", "safety": H.SAFETY, "expiry": exp.isoformat(), "spot": spot, "tau_years": tau,
                 "baseline": self.baseline_info(t, today.isoformat()),
                 "low_freq_sampling": bool(eng.low_freq()) if eng is not None else False,
-                "three_factor": H.three_factor_demand(rows, spot, tau, delta_spot_pct_5m=delta_spot_pct_5m,
-                                                      delta_iv_pts_5m=delta_iv_pts_5m, r=r, q=q),
+                "wall_profile": {"expiry": exp.isoformat(), "convention": WALL_CONVENTION, "n_strikes": len(profile)},
+                "three_factor": tf,
                 "smile": H.smile_diagnostics(rows, spot, tau, r=r, q=q),
                 "mid_butterfly": H.detect_mid_butterfly_violations(rows), "rnd": rnd_slim,
                 "speed_cliff": H.speed_cliff_strike(rows, spot, tau, r=r, q=q),

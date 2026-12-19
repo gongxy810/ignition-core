@@ -164,7 +164,7 @@ def test_rnd_service_wall_prob_uses_shared_resolver():
         res = {"K_grid": [80.0, 100.0, 120.0], "rnd_cdf": [0.0, 0.5, 1.0]}
         out = svc._wall_prob("X", sl, S, res)            # 无 walls_fn → EM 兜底
         assert out["source"] == "em_1sd" and out["p_below_pw"] is not None
-        svc.walls_fn = lambda t: {"strike_profile": [{"strike": 95.0, "gex": -3.0}, {"strike": 105.0, "gex": 4.0}]}
+        svc.walls_fn = lambda t, e=None: {"strike_profile": [{"strike": 95.0, "gex": -3.0}, {"strike": 105.0, "gex": 4.0}]}
         assert svc._wall_prob("X", sl, S, res)["source"] == "strike_profile"
         assert svc._wall_prob("X", {}, S, res)["source"] == "strike_profile"
         svc.walls_fn = None

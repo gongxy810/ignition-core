@@ -16,7 +16,7 @@ class RndService:
         self.ready = {}
         self.pushed = 0
         self.errors = 0
-        self.walls_fn = None   # ticker -> {'strike_profile': [...]}，由 main 注入（与 /api/hgreeks 同一拆墙口径）
+        self.walls_fn = None   # (ticker, expiry) -> {'strike_profile': [...]}，由 main 注入（与 /api/hgreeks 同一拆墙口径）
 
     def close(self):
         self.pool.shutdown(wait=True, cancel_futures=True)
@@ -43,7 +43,8 @@ class RndService:
     def _wall_prob(self, ticker, sl, spot, result):
         """拆墙优先（strike_profile）→ ±1SD EM 兜底 → 都无则 source=None（前端 —）。"""
         try:
-            profile = (self.walls_fn(ticker) or {}).get('strike_profile') if self.walls_fn else None
+            # 锁定同一 expiry（与本切片一致）；profile 由同切片、同持仓约定计算
+            profile = (self.walls_fn(ticker, sl.get('expiry')) or {}).get('strike_profile') if self.walls_fn else None
         except Exception:  # noqa: BLE001
             profile = None
         em = em_rails_1sd(spot, (sl.get('skew') or {}).get('atm_iv'), sl.get('tau'))

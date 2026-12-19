@@ -867,7 +867,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         return await _offload(st().micro.micro_view, _ticker(ticker))
 
     @app.get("/api/hgreeks")
-    async def hgreeks_view(ticker: str, delta_spot_pct_5m: float = 0.0, delta_iv_pts_5m: float = 0.0):
+    async def hgreeks_view(ticker: str, delta_spot_pct_5m: float | None = None, delta_iv_pts_5m: float | None = None):
         """任务 4：高阶 Greeks / 三因子对冲流（Charm 双口径）/ RND 墙体防坍缩 / Speed Cliff / Zomma Flip / 情景推演。"""
         t = _ticker(ticker)
         return await _offload(lambda: st().micro.hgreeks_view(

@@ -1,7 +1,7 @@
 import React from 'react';
 import { api } from '../services/api';
 import { usePollState } from '../panel/workbench';
-import { callSplitBadge, charmDual, fmtCharm, speedCliffText, zommaFlipText } from './hgModel';
+import { callSplitBadge, charmDual, fmtCharm, speedCliffText, threeFactorView, zommaFlipText } from './hgModel';
 import { statusBadges } from './wk';
 
 const INDEX = new Set(['SPX']);
@@ -12,6 +12,7 @@ export const HgreeksPanel: React.FC<{ ticker: string; live?: boolean }> = ({ tic
   const p = usePollState(() => (live && !INDEX.has(ticker) ? api.pulse(ticker) : Promise.resolve(null)), [ticker, live], 15_000);
   const d = h.v?.status === 'ok' ? h.v : null;
   const ch = charmDual(d);
+  const tf = threeFactorView(d);
   const cs = callSplitBadge(p.v);
   const badges = statusBadges(d);
   return (
@@ -28,6 +29,10 @@ export const HgreeksPanel: React.FC<{ ticker: string; live?: boolean }> = ({ tic
             <span><i className="dim">街口径 OI</i> <span className="mono">{fmtCharm(ch.street)}</span></span>
             <span><i className="dim">客户多头 0DTE</i> <span className="mono">{fmtCharm(ch.customer)}</span></span>
             {ch.diverge && <em data-testid="hg-diverge">⚠ 口径分歧</em>}
+          </div>
+          <div className="wk-hg-row" data-testid="hg-3f" title={tf.title}>
+            <i className="dim">三因子 5m{tf.missing.length > 0 && <em data-testid="hg-3f-missing"> ⚠ 缺数据</em>}</i>
+            <span className="mono">Γ <span data-testid="hg-3f-gamma">{tf.gamma}</span> · V <span data-testid="hg-3f-vanna">{tf.vanna}</span> · Σ <span data-testid="hg-3f-total">{tf.total}</span></span>
           </div>
           <div className="wk-hg-row" data-testid="hg-speed"><i className="dim">Speed Cliff</i><span className="mono">{speedCliffText(d)}</span></div>
           <div className="wk-hg-row" data-testid="hg-zomma"><i className="dim">Zomma Flip 漂移</i><span className="mono">{zommaFlipText(d)}</span></div>

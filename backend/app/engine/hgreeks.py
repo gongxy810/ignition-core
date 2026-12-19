@@ -17,10 +17,68 @@ M = 100.0
 TAU_MIN = 15.0 / (365 * 86400.0)       # 15 秒
 SPOT_VOL_BETA = -0.8                   # [工程口径] 现货每 +1% 对应 ATM IV 约 −0.8 vol pt（经验值，换标的须重估）
 VANNA_BUFFER_DAMP = 0.25
+NATURAL_MIN_PER_YEAR = 365.0 * 1440.0  # 自然日历时钟（分钟/年）
+FLIP_REL_TOL = 1e-9                    # Flip 支撑点：|GEX| 须 > 相对容差 × 曲线峰值
+FLIP_ABS_TOL = 1e-6                    # 以及 > 绝对容差（USD），全零 / 下溢平台不构成翻转
+
+
+def _finite_pos(x) -> bool:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and v > 0
+
+
+def _row_quality(r) -> tuple:
+    """同 (right, strike) 多条记录择优：非交叉 > 有有限正 MID > 价差更窄 > OI 更大。"""
+    b, a, m = r.get("bid"), r.get("ask"), r.get("mid")
+    crossed = b is not None and a is not None and float(b) > float(a)
+    has_mid = m is not None and _finite_pos(m)
+    spread = float(a) - float(b) if b is not None and a is not None and math.isfinite(float(a) - float(b)) else math.inf
+    oi = float(r["oi"]) if r.get("oi") is not None and math.isfinite(float(r["oi"])) else -1.0
+    return (not crossed, has_mid, -spread, oi)
+
+
+def dedupe_rows(rows) -> list[dict]:
+    """按 (right, strike) 去重归并，输出按 (right, strike) 严格递增。
+    完全相同的重复快照只保留一条；内容不同的同键记录（如 SPX/SPXW 同日同价）报价/IV 取质量最优者，
+    OI / volume 求和（两者均有限非负时；否则沿用最优者的原值交给下游有效性门拦截）。"""
+    groups: dict[tuple, list[dict]] = {}
+    for r in rows:
+        try:
+            k = float(r["strike"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if not math.isfinite(k):
+            continue
+        key = (r.get("right"), k)
+        g = groups.setdefault(key, [])
+        if not any(x == r for x in g):              # 完全相同的重复快照
+            g.append(r)
+    out = []
+    for key in sorted(groups, key=lambda x: (str(x[0]), x[1])):
+        g = groups[key]
+        best = dict(max(g, key=_row_quality))
+        best["strike"] = key[1]
+        if len(g) > 1:
+            for fld in ("oi", "volume"):
+                vals = [x.get(fld) for x in g]
+                if all(v is not None and math.isfinite(float(v)) and float(v) >= 0 for v in vals):
+                    best[fld] = float(sum(float(v) for v in vals))
+            best["merged"] = len(g)
+        out.append(best)
+    return out
 
 
 def bsm_greeks(spot, strike, sigma, tau, is_call, r=0.0, q=0.0) -> dict:
-    """解析 1/2/3 阶 BSM。charm_per_year = ∂Δ/∂t（年）；vanna = ∂Δ/∂σ；speed = ∂Γ/∂S；zomma = ∂Γ/∂σ。"""
+    """解析 1/2/3 阶 BSM。charm_per_year = ∂Δ/∂t（年）；vanna = ∂Δ/∂σ；speed = ∂Γ/∂S；zomma = ∂Γ/∂σ。
+    公开入口：spot / strike / sigma / tau 须有限（非有限 → ValueError）；有效值的 σ、τ 仍按下界做数值保护。"""
+    for name, v in (("spot", spot), ("strike", strike), ("sigma", sigma), ("tau", tau)):
+        if not np.all(np.isfinite(np.asarray(v, float))):
+            raise ValueError(f"bsm_greeks: {name} 含 NaN/Inf")
+    if not (np.all(np.asarray(spot, float) > 0) and np.all(np.asarray(strike, float) > 0)):
+        raise ValueError("bsm_greeks: spot / strike 必须 > 0")
     sig = np.maximum(np.asarray(sigma, float), SIGMA_FLOOR)
     tau = np.maximum(np.asarray(tau, float), TAU_MIN)
     g = greeks(spot, strike, tau, sig, is_call, r, q)
@@ -34,10 +92,28 @@ def _arr(rows, key):
     return np.array([np.nan if r.get(key) is None else float(r[key]) for r in rows], dtype=float)
 
 
+def _scalar_ok(spot, tau) -> bool:
+    try:
+        s, t = float(spot), float(tau)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(s) and s > 0 and math.isfinite(t) and t >= TAU_MIN
+
+
 def _valid(rows, spot, tau):
+    """有效合约门（4.txt §2.1）：IV、OI、K 有限；IV > σ 下限；OI ≥ 0（合法 0 保留为零暴露，负值/NaN/Inf 拒绝）；
+    spot、tau 有限且达门槛。"""
     iv, oi = _arr(rows, "iv"), _arr(rows, "oi")
     K = _arr(rows, "strike")
-    return np.isfinite(iv) & (iv > SIGMA_FLOOR) & np.isfinite(oi) & (oi >= 0) & np.isfinite(K) & (K > 0) & (spot > 0) & (tau >= TAU_MIN)
+    if not _scalar_ok(spot, tau):
+        return np.zeros(len(rows), dtype=bool)
+    return np.isfinite(iv) & (iv > SIGMA_FLOOR) & np.isfinite(oi) & (oi >= 0) & np.isfinite(K) & (K > 0)
+
+
+def _select(rows, spot, tau):
+    rows = dedupe_rows(rows)
+    ok = _valid(rows, spot, tau)
+    return [r_ for r_, k in zip(rows, ok) if k]
 
 
 def _book(rows, convention: str):
@@ -51,22 +127,32 @@ def _book(rows, convention: str):
 
 
 def three_factor_demand(rows, spot: float, tau: float, *, delta_spot_pct_5m: float, delta_iv_pts_5m: float,
-                        r: float = 0.0, q: float = 0.0) -> dict:
+                        r: float = 0.0, q: float = 0.0, clock_minutes_per_year: float = NATURAL_MIN_PER_YEAR) -> dict:
     """Gamma / Vanna / Charm 5 分钟美元名义对冲需求，两套持仓口径并列。
-    Vanna 必须 × spot（防 SPX 上约 7000 倍的单位错配）。"""
-    ok = _valid(rows, spot, tau)
-    if not ok.any():
+    Vanna 必须 × spot（防 SPX 上约 7000 倍的单位错配）。
+    clock_minutes_per_year：tau 所用时钟的「每年分钟数」。charm_per_year = ∂Δ/∂t 以该时钟的年为单位，
+    5 分钟增量 = charm_per_year × 5 / clock_minutes_per_year（自然时钟 = /365 × 5/1440；
+    SPX 业务时钟 102060 时不得再 /365，否则低估 525600/102060 ≈ 5.15 倍）。"""
+    try:
+        cm = float(clock_minutes_per_year)
+        shocks_ok = math.isfinite(float(delta_spot_pct_5m)) and math.isfinite(float(delta_iv_pts_5m))
+    except (TypeError, ValueError):
+        cm, shocks_ok = float("nan"), False
+    if not (math.isfinite(cm) and cm > 0) or not shocks_ok:
+        return {"status": "unavailable", "safety": SAFETY, "detail": "时钟或 5 分钟变动参数非有限"}
+    sel = _select(rows, spot, tau)
+    if not sel:
         return {"status": "unavailable", "safety": SAFETY}
-    sel = [r for r, k in zip(rows, ok) if k]
     K, iv = _arr(sel, "strike"), _arr(sel, "iv")
     call = np.array([r["right"] == "C" for r in sel])
     g = bsm_greeks(spot, K, iv, tau, call, r, q)
-    out = {"status": "ok", "safety": SAFETY, "unit": "USD_5m (+买入标的 / −卖出标的)", "conventions": {}}
+    out = {"status": "ok", "safety": SAFETY, "unit": "USD_5m (+买入标的 / −卖出标的)", "conventions": {},
+           "clock_minutes_per_year": cm, "clock_basis": "natural" if cm == NATURAL_MIN_PER_YEAR else "business"}
     for conv in ("street_oi", "customer_long_0dte"):
         Q = _book(sel, conv)
         net_gex_1pct = float((Q * M * g["gamma"]).sum() * spot ** 2 * 0.01)
         vanna_sh = float((Q * M * g["vanna"]).sum() * 0.01)                    # 账面股数 / 1 vol pt（做市商期权账面 Δ 变化）
-        charm_sh_day = float((Q * M * g["charm_per_year"]).sum() / 365.0)       # 账面股数 / 日历日
+        charm_sh_day = float((Q * M * g["charm_per_year"]).sum() * 1440.0 / cm)  # 账面股数 / 1440 时钟分钟（自然时钟 = 日历日）
         gamma_d = -net_gex_1pct * delta_spot_pct_5m
         vanna_d = -vanna_sh * spot * delta_iv_pts_5m
         charm_d = -(charm_sh_day * spot * 5.0 / 1440.0)
@@ -82,6 +168,7 @@ def detect_mid_butterfly_violations(rows, tol_abs: float = 0.05, tol_rel: float 
     交叉报价（bid > ask）直接标违规。"""
     bad: list[dict] = []
     total = 0
+    rows = dedupe_rows(rows)                         # (right, strike) 去重：保证差分节点严格递增，杜绝 k2 == k0 除零
     for right in ("C", "P"):
         pts = sorted(((float(r["strike"]), r) for r in rows if r["right"] == right and r.get("mid") is not None
                       and float(r["mid"]) > 0), key=lambda x: x[0])
@@ -95,6 +182,8 @@ def detect_mid_butterfly_violations(rows, tol_abs: float = 0.05, tol_rel: float 
             worst, w_i = 0.0, None
             for i in range(1, len(pts) - 1):
                 (k0, a), (k1, b), (k2, c) = pts[i - 1], pts[i], pts[i + 1]
+                if not (k0 < k1 < k2):
+                    continue
                 w = (k1 - k0) / (k2 - k0)
                 interp = (1 - w) * float(a["mid"]) + w * float(c["mid"])
                 excess = float(b["mid"]) - interp
@@ -127,8 +216,7 @@ def _rr25_at(spot, K, iv, call, tau, r, q):
 def smile_diagnostics(rows, spot: float, tau: float, *, r=0.0, q=0.0, bf25_hist: list[float] | None = None,
                       observed_drr25_pts: float | None = None, spot_move_pct: float = 0.0) -> dict:
     """25Δ 蝶式 + Sticky-Strike skew_gamma（现货 ±1% 扰动、固定各行权价 IV 重算 RR25）。"""
-    ok = _valid(rows, spot, tau)
-    sel = [r_ for r_, k in zip(rows, ok) if k]
+    sel = _select(rows, spot, tau)
     if len(sel) < 6:
         return {"status": "unavailable", "safety": SAFETY}
     K, iv = _arr(sel, "strike"), _arr(sel, "iv")
@@ -175,7 +263,8 @@ def separate_walls(strike_profile, spot: float) -> dict:
         return {"put_wall": None, "call_wall": None, "zero_gamma": None}
     above = [(k, g) for k, g in pts if k >= spot]
     below = [(k, g) for k, g in pts if k <= spot]
-    cw = max(above, key=lambda x: x[1])[0] if above else None
+    pos_above = [x for x in above if x[1] > 0]
+    cw = max(pos_above, key=lambda x: x[1])[0] if pos_above else None   # 上墙必须为正 GEX；全负 → 缺失（交由降级）
     if below:
         neg = [x for x in below if x[1] < 0]
         pw = min(neg, key=lambda x: x[1])[0] if neg else max(below, key=lambda x: abs(x[1]))[0]
@@ -189,7 +278,7 @@ def separate_walls(strike_profile, spot: float) -> dict:
             zs.append(prev[0] + (k - prev[0]) * (0 - prev[1]) / (cum - prev[1]))
         prev = (k, cum)
     zg = min(zs, key=lambda z: abs(z - spot)) if zs else None
-    return {"put_wall": pw, "call_wall": cw, "zero_gamma": zg}
+    return {"put_wall": pw, "call_wall": cw, "zero_gamma": zg, "zero_gamma_method": "cumulative_strike_gex"}
 
 
 def em_rails_1sd(spot: float, atm_iv, tau: float):
@@ -237,12 +326,20 @@ def wall_probabilities(ks, cdf, walls: dict) -> dict:
 
 def local_rnd(rows, spot: float, tau: float, *, put_wall=None, call_wall=None, strike_profile=None, r: float = 0.0,
               em_rails=None) -> dict:
-    """局部 Breeden-Litzenberger：清洗后 OTM 价格（put 经 parity 转 call 价）→ 二阶差分 → 截负归一。"""
+    """局部 Breeden-Litzenberger：清洗后 OTM 价格（put 经 parity 转 call 价）→ 二阶差分 → 截负归一。
+    准入与归一化前后均核验有限性（strike/mid/spot/tau/r、质量、PDF、CDF 单调、分位数），失败 → unavailable。"""
+    try:
+        r = float(r)
+    except (TypeError, ValueError):
+        r = float("nan")
+    if not _scalar_ok(spot, tau) or not math.isfinite(r):
+        return {"status": "unavailable", "safety": SAFETY, "detail": "spot / tau / r 非有限或不达门槛"}
+    rows = dedupe_rows(rows)
     clean = detect_mid_butterfly_violations(rows)
     bad = {(b["right"], b["strike"]) for b in clean["violations"]}
     mids = {}
     for r_ in rows:
-        if r_.get("mid") is None or float(r_["mid"]) <= 0 or (r_["right"], float(r_["strike"])) in bad:
+        if not _finite_pos(r_.get("mid")) or not _finite_pos(r_.get("strike")) or (r_["right"], float(r_["strike"])) in bad:
             continue
         mids.setdefault(float(r_["strike"]), {})[r_["right"]] = float(r_["mid"])
     fs = [k + d["C"] - d["P"] for k, d in mids.items() if "C" in d and "P" in d and abs(k - spot) <= 0.03 * spot]
@@ -264,15 +361,24 @@ def local_rnd(rows, spot: float, tau: float, *, put_wall=None, call_wall=None, s
     for i in range(1, len(k) - 1):
         h1, h2 = k[i] - k[i - 1], k[i + 1] - k[i]
         pdf[i] = 2.0 * ((c[i + 1] - c[i]) / h2 - (c[i] - c[i - 1]) / h1) / (h1 + h2) / disc
+    if not (np.all(np.isfinite(k)) and np.all(np.isfinite(c)) and np.all(np.diff(k) > 0)):
+        return {"status": "unavailable", "safety": SAFETY, "mid_butterfly": clean, "detail": "价格/行权价非有限或不严格递增"}
     pdf = np.maximum(pdf, 0.0)
     integ = getattr(np, "trapezoid", None) or np.trapz
     mass = float(integ(pdf, k))
-    if mass <= 1e-12:
-        return {"status": "unavailable", "safety": SAFETY, "mid_butterfly": clean, "detail": "密度质量为零"}
+    if not np.all(np.isfinite(pdf)) or not math.isfinite(mass) or mass <= 1e-12:
+        return {"status": "unavailable", "safety": SAFETY, "mid_butterfly": clean, "detail": "密度非有限或质量为零"}
     pdf /= mass
     cdf = np.concatenate([[0.0], np.cumsum(0.5 * (pdf[1:] + pdf[:-1]) * np.diff(k))])
+    if not (np.all(np.isfinite(cdf)) and cdf[-1] > 0):
+        return {"status": "unavailable", "safety": SAFETY, "mid_butterfly": clean, "detail": "CDF 非有限"}
     cdf = np.clip(cdf / cdf[-1], 0, 1)
+    if not (np.all(np.isfinite(pdf)) and np.all(np.diff(cdf) >= -1e-12)):
+        return {"status": "unavailable", "safety": SAFETY, "mid_butterfly": clean, "detail": "PDF/CDF 校验失败"}
     q_ = lambda p: float(np.interp(p, cdf, k))  # noqa: E731
+    qs = {p: q_(p) for p in (0.10, 0.25, 0.75, 0.90)}
+    if not all(math.isfinite(v) for v in qs.values()):
+        return {"status": "unavailable", "safety": SAFETY, "mid_butterfly": clean, "detail": "分位数非有限"}
     rw = resolve_walls(spot, put_wall, call_wall, strike_profile, em_rails)
     guard, walls, zero_gamma = rw["wall_guard_triggered"], {"put_wall": rw["put_wall"], "call_wall": rw["call_wall"]}, rw["zero_gamma"]
     tail = lambda x, below: None if x is None else float(np.interp(x, k, cdf)) if below else float(1 - np.interp(x, k, cdf))  # noqa: E731
@@ -285,8 +391,7 @@ def local_rnd(rows, spot: float, tau: float, *, put_wall=None, call_wall=None, s
 # ---------------- 三阶结构 ----------------
 def speed_cliff_strike(rows, spot: float, tau: float, *, r=0.0, q=0.0, convention: str = "street_oi") -> dict:
     """spot ± max(25, 10%·spot) 内 |Speed USD/pt| 最大的行权价（Σ Q̂·M·Speed·S²，按行权价合并）。"""
-    ok = _valid(rows, spot, tau)
-    sel = [r_ for r_, k in zip(rows, ok) if k]
+    sel = _select(rows, spot, tau)
     if not sel:
         return {"status": "unavailable", "safety": SAFETY}
     K, iv = _arr(sel, "strike"), _arr(sel, "iv")
@@ -316,21 +421,26 @@ def _gex_curve(rows_sel, spot_grid, tau, iv_shift, r, q, convention):
 
 
 def _first_flip(grid, curve, center):
+    """可靠 0-Gamma 穿越：只在相邻「支撑点」之间找异号（支撑点 = 有限且 |GEX| 超过数值容差）；
+    全零 / 下溢平台被跳过，不构成翻转。无可靠穿越 → None。"""
+    grid, curve = np.asarray(grid, float), np.asarray(curve, float)
+    fin = np.isfinite(curve) & np.isfinite(grid)
+    if not fin.any():
+        return None
+    tol = max(FLIP_ABS_TOL, FLIP_REL_TOL * float(np.max(np.abs(curve[fin]))))
+    sup = [i for i in range(len(grid)) if fin[i] and abs(curve[i]) > tol]
     flips = []
-    for i in range(len(grid) - 1):
-        a, b = curve[i], curve[i + 1]
-        if a == 0:
-            flips.append(float(grid[i]))
-        elif (a < 0) != (b < 0) and b != a:
-            flips.append(float(grid[i] + (grid[i + 1] - grid[i]) * (0 - a) / (b - a)))
+    for i, j in zip(sup, sup[1:]):
+        a, b = curve[i], curve[j]
+        if (a < 0) != (b < 0):
+            flips.append(float(grid[i] + (grid[j] - grid[i]) * (0 - a) / (b - a)))
     return min(flips, key=lambda f: abs(f - center)) if flips else None
 
 
 def zomma_flip_shift(rows, spot: float, tau: float, *, r=0.0, q=0.0, convention: str = "street_oi",
                      span: float = 0.08, steps: int = 36) -> dict:
     """全链 IV 平移 0 / +1 vol pt，各在 36 步网格上线性插值求最靠近中心的 0-Gamma，输出 f1 − f0。"""
-    ok = _valid(rows, spot, tau)
-    sel = [r_ for r_, k in zip(rows, ok) if k]
+    sel = _select(rows, spot, tau)
     if not sel:
         return {"status": "unavailable", "safety": SAFETY}
     grid = np.linspace(spot * (1 - span), spot * (1 + span), steps)
@@ -344,13 +454,13 @@ def zomma_flip_shift(rows, spot: float, tau: float, *, r=0.0, q=0.0, convention:
 def build_future_scenarios(rows, spot: float, tau: float, *, r=0.0, q=0.0, convention: str = "street_oi",
                            rnd: dict | None = None, walls: dict | None = None, em_cone: dict | None = None,
                            moves=(-0.02, -0.01, 0.01, 0.02)) -> dict:
-    ok = _valid(rows, spot, tau)
-    sel = [r_ for r_, k in zip(rows, ok) if k]
+    sel = _select(rows, spot, tau)
     if not sel:
         return {"status": "unavailable", "safety": SAFETY, "scenarios": []}
     grid = np.linspace(spot * 0.95, spot * 1.05, 101)
     gex = _gex_curve(sel, grid, tau, 0.0, r, q, convention)
-    zg = _first_flip(grid, gex, spot)
+    zg = _first_flip(grid, gex, spot)                  # 当前（未冲击）可靠 Flip
+    gtol = max(FLIP_ABS_TOL, FLIP_REL_TOL * float(np.max(np.abs(gex))))
     K, iv = _arr(sel, "strike"), _arr(sel, "iv")
     call = np.array([r_["right"] == "C" for r_ in sel])
     Q = _book(sel, convention)
@@ -365,10 +475,13 @@ def build_future_scenarios(rows, spot: float, tau: float, *, r=0.0, q=0.0, conve
         gamma_hedge = float(-(0.5 * (gp[1:] + gp[:-1]) * dlnS_pct).sum())
         d_iv = SPOT_VOL_BETA * mv * 100.0
         vanna_hedge = -vanna_book * spot * d_iv
+        zg_shock = _first_flip(grid, _gex_curve(sel, grid, tau, d_iv / 100.0, r, q, convention), spot)  # 按本档冲击后 IV 重算
         crossed_zg = zg is not None and (min(spot, tgt) <= zg <= max(spot, tgt))
-        end_neg = float(np.interp(tgt, grid, gex)) < 0
-        if mv < 0 and end_neg and vanna_hedge * gamma_hedge < 0:
-            vanna_hedge *= VANNA_BUFFER_DAMP            # 负 Gamma 区：正向 Vanna 缓冲最多保留 25%，避免低估杀跌加速
+        end_neg = float(np.interp(tgt, grid, gex)) < -gtol      # 可靠负 Gamma（超过数值容差）
+        vanna_damped = False
+        if mv < 0 and end_neg and vanna_hedge > 0:
+            vanna_hedge *= VANNA_BUFFER_DAMP            # 只削弱正向 Vanna 缓冲（≤25%）；负向 Vanna 卖压绝不削减
+            vanna_damped = True
         total = gamma_hedge + vanna_hedge
         if mv < 0 and end_neg:
             note = "跌破零Gamma进入负Gamma加速，严禁盲目左侧接刀"
@@ -382,7 +495,8 @@ def build_future_scenarios(rows, spot: float, tau: float, *, r=0.0, q=0.0, conve
         scen.append({"move_pct": mv * 100, "target_spot": tgt, "iv_shock_pts": d_iv, "gamma_hedge_usd": gamma_hedge,
                      "vanna_hedge_usd": vanna_hedge, "est_dealer_hedge_demand_usd": total,
                      "dealer_hedge_dir": "buy" if total > 1e6 else "sell" if total < -1e6 else "neutral",
-                     "projected_zero_gamma": zg, "negative_gamma_at_target": end_neg,
+                     "projected_zero_gamma": zg_shock, "current_zero_gamma": zg, "vanna_damped": vanna_damped,
+                     "negative_gamma_at_target": end_neg,
                      "wall_breached": bool((w.get("put_wall") is not None and tgt < w["put_wall"])
                                            or (w.get("call_wall") is not None and tgt > w["call_wall"])),
                      "rnd_tail_prob": None if not rnd or rnd.get("status") != "ok" else
