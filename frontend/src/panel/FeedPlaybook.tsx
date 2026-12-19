@@ -10,9 +10,11 @@ import { etClock, filterFeed, fmtInt, fmtUsdK, latestFirst, sideLabel, useLiveKi
  * FEED：/api/feed（module2 §2.1 四级分类器方向、权利金、Δ）；PLAYBOOK：/api/signals 事件（含规格状态与口径）。
  */
 const H_KEY = 'ignition-feed-h';
+/** 大单流最多渲染的行数（DOM 上限；接口本身也只取最近 150 笔）。 */
+export const FEED_MAX_ROWS = 200;
 const FILTERS: Array<{ k: FeedFilter; l: string }> = [{ k: 'all', l: '全部' }, { k: 'call', l: '仅 Call' }, { k: 'put', l: '仅 Put' }, { k: 'big', l: '>$50K' }];
 
-export const FeedPlaybook: React.FC<{ ticker: string; signals: SignalsResp | null }> = ({ ticker, signals }) => {
+const FeedPlaybookImpl: React.FC<{ ticker: string; signals: SignalsResp | null }> = ({ ticker, signals }) => {
   const [tab, setTab] = useState<'feed' | 'tape' | 'playbook'>('feed');
   const [flt, setFlt] = useState<FeedFilter>('all');
   const [open, setOpen] = useState(true);
@@ -35,7 +37,7 @@ export const FeedPlaybook: React.FC<{ ticker: string; signals: SignalsResp | nul
     try { localStorage.setItem(H_KEY, String(Math.round(h))); } catch { /* ignore */ }
   }, [h]);
 
-  const rows = filterFeed(feed?.rows ?? [], flt);
+  const rows = filterFeed(feed?.rows ?? [], flt).slice(0, FEED_MAX_ROWS);
   const events = latestFirst(signals?.events, 100);
   const dets = signals?.detectors ?? {};
 
@@ -111,3 +113,6 @@ export const FeedPlaybook: React.FC<{ ticker: string; signals: SignalsResp | nul
     </section>
   );
 };
+
+/** memo：父组件（App）重渲染而本组件 props 未变时跳过。 */
+export const FeedPlaybook = React.memo(FeedPlaybookImpl);

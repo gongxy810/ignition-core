@@ -7,6 +7,7 @@ import { BUILD_POLL_MS, beep, newBeeps, pulseCache, pulseStore } from '../flow/p
 import { api } from '../services/api';
 import { workstation } from '../styles/tokens';
 import { canvasLayer } from './ema';
+import { chartVisible, onChartVisible } from '../chart/visibility';
 
 /**
  * 主图 Flow Pulse / Liq-Flex 标记层（各自独立的原生指标 = 各自独立的顶栏开关；与 Market Tide / HIRO 互不依赖）。
@@ -90,15 +91,18 @@ function createTagIndicator<R>(cfg: { key: MicroKey; title: string; fetch: (tick
     ctx.emit({ title: `${cfg.title} ${data === null ? '· 加载中…' : tags.length ? tags.length : '· 0 信号'}`, series: [] });
     if (data !== null) setMicroState(cfg.key, { phase: 'ok', count: tags.length });
   };
+  let stale = false;
   const load = () => {
     if (!ctx || !running || inflight) return;
+    if (!chartVisible()) { stale = true; return; }   // 主图被切走：不轮询，切回补拉
     const cur = tickerOf(ctx.symbol);
     if (cur !== tk) { tk = cur; data = null; setMicroState(cfg.key, { phase: 'loading', count: 0 }); }
     inflight = true;
     void cfg.fetch(cur).then((r) => { inflight = false; if (!dead && cur === tk) { data = r; push(); } },
       () => { inflight = false; if (!dead) setMicroState(cfg.key, { phase: 'error', count: 0, note: '读取失败，10 秒后重试' }); });
   };
-  const open = () => { running = true; setMicroState(cfg.key, { phase: 'loading', count: 0 }); load(); push(); window.clearInterval(timer); timer = window.setInterval(load, POLL_MS); };
+  let offVis: (() => void) | null = null;
+  const open = () => { offVis ??= onChartVisible((v) => { if (v && stale) { stale = false; load(); } }); running = true; setMicroState(cfg.key, { phase: 'loading', count: 0 }); load(); push(); window.clearInterval(timer); timer = window.setInterval(load, POLL_MS); };
   const close = () => { running = false; setMicroState(cfg.key, { phase: 'idle', count: 0 }); window.clearInterval(timer); timer = 0; ctx?.pushData(undefined); };
   return {
     start(c) { ctx = c; dead = false; open(); },
@@ -107,7 +111,7 @@ function createTagIndicator<R>(cfg: { key: MicroKey; title: string; fetch: (tick
     setInputs: () => { if (cur() !== tk) load(); push(); },
     suspend: close,
     resume: open,
-    stop() { dead = true; close(); ctx = null; data = null; tk = ''; },
+    stop() { dead = true; close(); offVis?.(); offVis = null; ctx = null; data = null; tk = ''; },
   };
 }
 

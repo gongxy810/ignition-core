@@ -5,6 +5,7 @@ import { tickerOf } from '../chart/marketStore';
 import { mergePoint, type FlowPanelResp, type FlowPointMsg, type FlowSeries } from '../flow/model';
 import { api } from '../services/api';
 import { liveSocket } from '../services/ws';
+import { chartVisible, onChartVisible } from '../chart/visibility';
 import { canvasLayer } from './ema';
 import { alignToBars, computeTideSpread, sanitizeTideOpts, type TideDir, type TideOpts } from './marketTideSpread';
 import { flowSpan } from './overlays';
@@ -45,7 +46,9 @@ export function openTideSource(ticker: string, onChange: () => void): TideSource
   let dead = false; let inflight = false; let cur: string | null = null;
   let data: TideData | null = null;
   let late: FlowPointMsg[] = [];
+  let stale = false;
   const load = () => {
+    if (!chartVisible()) { stale = true; return; }   // 主图被切走：不轮询，切回补拉
     if (inflight) return;
     inflight = true; late = [];
     void api.flowPanel(ticker, { otm_only: 'false' }).then((v: FlowPanelResp) => {
@@ -57,7 +60,11 @@ export function openTideSource(ticker: string, onChange: () => void): TideSource
     }, () => { inflight = false; });   // 失败保留上次数据，下次轮询重试
   };
   load();
-  const off = liveSocket.subscribe([`flowpanel:${ticker}`]);
+  let off: (() => void) | null = chartVisible() ? liveSocket.subscribe([`flowpanel:${ticker}`]) : null;
+  const offVis = onChartVisible((v) => {     // 隐藏期间退订 WS；切回重新订阅并补拉
+    if (v) { off ??= liveSocket.subscribe([`flowpanel:${ticker}`]); stale = false; load(); }   // 退订期间漏掉的推送点由整段重拉补齐
+    else { off?.(); off = null; }
+  });
   const offItem = liveSocket.onItem((it) => {
     if (it.type !== 'flowpanel' || it.ticker !== ticker) return;
     if (it.day !== cur) { if (cur !== null && String(it.day) > cur) load(); return; }
@@ -66,7 +73,7 @@ export function openTideSource(ticker: string, onChange: () => void): TideSource
     if (data) { data = { ...data, series: mergePoint(data.series, p, false) }; onChange(); }
   });
   const poll = window.setInterval(load, POLL_MS);
-  return { get: () => data, close() { dead = true; off(); offItem(); window.clearInterval(poll); } };
+  return { get: () => data, close() { dead = true; off?.(); offVis(); offItem(); window.clearInterval(poll); } };
 }
 
 // ---------------- 载荷与绘制 ----------------
@@ -215,7 +222,12 @@ function createTide(): NativeIndicator {
       })),
     });
   };
-  function schedule() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; compute(); }); }
+  let dirty = false;
+  function schedule() {
+    if (!chartVisible()) { dirty = true; return; }
+    if (!raf) raf = requestAnimationFrame(() => { raf = 0; compute(); });
+  }
+  const offVisT = onChartVisible((v) => { if (v && dirty) { dirty = false; schedule(); } });
   const teardown = () => {
     running = false; ctx?.pushData(undefined);
     src?.close(); src = null; srcTk = '';
@@ -229,7 +241,7 @@ function createTide(): NativeIndicator {
     setInputs: () => compute(),
     suspend() { running = false; ctx?.pushData(undefined); src?.close(); src = null; srcTk = ''; },
     resume() { running = true; compute(); },
-    stop() { teardown(); ctx = null; },
+    stop() { teardown(); offVisT(); ctx = null; },
   };
 }
 

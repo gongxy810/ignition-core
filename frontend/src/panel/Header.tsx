@@ -1,7 +1,14 @@
 import React from 'react';
 import type { MocResp, QuoteItem } from './types';
 import { DASH, fmtPrice, fmtUsdM } from './format';
-import { fmtPct } from './workbench';
+import { fmtPct, usePoll } from './workbench';
+import { api } from '../services/api';
+
+const QUOTES_MS = 10_000;
+/** 报价轮询（10 s）：只在用到的组件里订阅，App 顶层不再因报价刷新整树重绘。 */
+export function useQuotes(): QuoteItem[] {
+  return usePoll(() => api.quotes(), [], QUOTES_MS) ?? [];
+}
 
 /**
  * 顶部第 1 层（32px）：视图切换 · 标题 · LIVE / 休市回放点 · MOC 开关 · 标的名（点开搜索）+ 现价 · 今日信号数 · 布局模式。
@@ -14,7 +21,9 @@ export const LAYOUTS: Array<{ k: LayoutMode; l: string }> = [{ k: 'standard', l:
 interface HeaderProps {
   view: ViewName; onView: (v: ViewName) => void;
   layout: LayoutMode; onLayout: (l: LayoutMode) => void;
-  ticker: string; quote: QuoteItem | undefined; signalsToday: number | null;
+  ticker: string; signalsToday: number | null;
+  /** 不传 = 组件内部轮询报价（默认） */
+  quote?: QuoteItem;
   live: boolean; replayDay: string | null; moc: MocResp | null;
   /** 点标的名 → TradingView 风格搜索框 */
   onPickTicker: () => void;
@@ -22,7 +31,9 @@ interface HeaderProps {
   mocOpen: boolean; onToggleMoc: () => void;
 }
 
-export const HeaderBar: React.FC<HeaderProps> = ({ view, onView, layout, onLayout, ticker, quote, signalsToday, live, replayDay, moc, onPickTicker, mocOpen, onToggleMoc }) => {
+export const HeaderBar: React.FC<HeaderProps> = React.memo(({ view, onView, layout, onLayout, ticker, quote: quoteProp, signalsToday, live, replayDay, moc, onPickTicker, mocOpen, onToggleMoc }) => {
+  const quotes = useQuotes();
+  const quote = quoteProp ?? quotes.find((q) => q.ticker === ticker);
   const mocOk = moc?.status === 'ok';
   return (
     <div className="hdr1" data-testid="header">
@@ -54,4 +65,5 @@ export const HeaderBar: React.FC<HeaderProps> = ({ view, onView, layout, onLayou
       </>}
     </div>
   );
-};
+});
+HeaderBar.displayName = 'HeaderBar';

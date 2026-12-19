@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { liveSocket } from '../services/ws';
 import type { ExposuresResp, FeedRow, LadderResp, LevelsResp, SignalEvent, SurfaceResp } from './types';
 
@@ -11,10 +11,24 @@ import type { ExposuresResp, FeedRow, LadderResp, LevelsResp, SignalEvent, Surfa
  * WebSocket 实时驱动：订阅 topic（如 `flow:SPY`），每收到一条推送返回值 +1（节流 throttleMs）。
  * 夜航社 flow 推送到达后端 → 后端每秒 publish flow:{T} → 这里触发 FEED / STRIKE LADDER 立即重取，不必等轮询。
  */
+/**
+ * 面板是否处于可见视图（主图页被切走时为 false）：轮询与 WS 订阅暂停，切回时立即补拉一次。默认 true（其他页面不受影响）。
+ */
+export const PanelActive = createContext(true);
+
+/** deps 浅比较变化计数（区分「依赖变了 → 清空重拉」与「只是重新激活 → 保留旧值补拉」）。 */
+function useDepsVersion(deps: unknown[]): number {
+  const ref = useRef<{ deps: unknown[]; v: number }>({ deps, v: 0 });
+  const prev = ref.current.deps;
+  if (prev.length !== deps.length || prev.some((d, i) => !Object.is(d, deps[i]))) ref.current = { deps, v: ref.current.v + 1 };
+  return ref.current.v;
+}
+
 export function useLiveKick(topic: string | null, throttleMs = 2000): number {
   const [n, setN] = useState(0);
+  const active = useContext(PanelActive);
   useEffect(() => {
-    if (!topic) return undefined;
+    if (!topic || !active) return undefined;
     const [type, ticker] = topic.split(':');
     let last = 0;
     let timer = 0;
@@ -26,7 +40,7 @@ export function useLiveKick(topic: string | null, throttleMs = 2000): number {
       if (!timer) timer = window.setTimeout(() => { timer = 0; last = Date.now(); setN((x) => x + 1); }, throttleMs - (now - last));
     });
     return () => { off(); offItem(); window.clearTimeout(timer); };
-  }, [topic, throttleMs]);
+  }, [topic, throttleMs, active]);
   return n;
 }
 
@@ -58,9 +72,13 @@ export function usePollState<T>(fn: () => Promise<T>, deps: unknown[], ms: numbe
   ref.current = fn;
   const gen = useRef(0);
   const run = useRef<() => void>(() => undefined);
+  const active = useContext(PanelActive);
+  const ver = useDepsVersion(deps);
+  const shownVer = useRef(-1);
   useEffect(() => {
+    if (!active) { run.current = () => undefined; return undefined; }   // 隐藏：不轮询，保留上次数据
     const g = ++gen.current;
-    setSt({ v: null, state: 'loading', err: null });
+    if (shownVer.current !== ver) { shownVer.current = ver; setSt({ v: null, state: 'loading', err: null }); }
     const load = () => {
       const tm = window.setTimeout(() => { if (gen.current === g) setSt((s) => (s.state === 'ok' ? s : { ...s, state: 'timeout' })); }, POLL_TIMEOUT_MS);
       ref.current().then(
@@ -72,8 +90,7 @@ export function usePollState<T>(fn: () => Promise<T>, deps: unknown[], ms: numbe
     load();
     const id = window.setInterval(load, ms);
     return () => { gen.current++; window.clearInterval(id); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
+  }, [ver, active]);
   useEffect(() => { if (kick) run.current(); }, [kick]);
   return { ...st, reload: () => run.current() };
 }

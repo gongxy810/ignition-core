@@ -106,3 +106,26 @@ export class UoaStore {
     return this.list;
   }
 }
+
+// ---------------- 虚拟滚动（卡片高度不一：已测高优先，否则按折叠 / 展开估算） ----------------
+export const CARD_EST_H = 41;   // 折叠卡片 38px + 3px 间距
+export const LEG_EST_H = 34;
+
+/** 每张卡片的顶端偏移（长度 n+1，末项 = 总高）。 */
+export function cardOffsets(ids: string[], heightOf: (id: string, i: number) => number): number[] {
+  const out = new Array<number>(ids.length + 1);
+  out[0] = 0;
+  for (let i = 0; i < ids.length; i++) out[i + 1] = out[i] + heightOf(ids[i], i);
+  return out;
+}
+
+/** 可见区间 [from, to)：二分找首个可见卡片，前后各多渲染 overscan 张。height<=0（未布局 / jsdom）→ 全部渲染。 */
+export function visibleRange(offsets: number[], scrollTop: number, height: number, overscan = 6): { from: number; to: number } {
+  const n = offsets.length - 1;
+  if (height <= 0 || n <= 0) return { from: 0, to: Math.max(0, n) };
+  let lo = 0, hi = n;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (offsets[mid + 1] <= scrollTop) lo = mid + 1; else hi = mid; }
+  let to = lo;
+  while (to < n && offsets[to] < scrollTop + height) to++;
+  return { from: Math.max(0, lo - overscan), to: Math.min(n, to + overscan) };
+}

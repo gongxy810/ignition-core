@@ -5,7 +5,8 @@ import { VELA_TIMEFRAMES, barsStore, marketKey, tickerOf } from './marketStore';
 import { displayBarsFor, marketData, type TickerSeries } from './marketData';
 import { registerIgnitionTheme } from './theme';
 import { volumeAction } from './volumeSync';
-import { panelStore } from '../panel/panelStore';
+import { panelStore, usePanelOf } from '../panel/panelStore';
+import { chartVisible, onChartVisible } from './visibility';
 import { registerAio } from '../indicators/ictAio/plugin';
 import { EMA_TYPE, registerEmaIndicator } from '../indicators/ema';
 import { ICT_LP_TYPE, LP_AVAILABLE, registerIctIndicators } from '../indicators/indicators';
@@ -116,9 +117,11 @@ export interface VelaChartProps {
   persistKey?: string;
   /** 图表就绪（或销毁时传 null）：主面板顶栏用它切周期 / 线型 / 复位视图、开关指标。 */
   onReady?: (ws: VelaWorkspace | null) => void;
+  /** 主图视图可见（切到其他页时 false）：隐藏期间不向 Vela 推新 K 线（不重绘），切回立即补推最新。实例保留不卸载。 */
+  visible?: boolean;
 }
 
-export const VelaChart: React.FC<VelaChartProps> = ({ ticker, onTickerChange, persistKey = 'ignition-main-v1', onReady }) => {
+export const VelaChart: React.FC<VelaChartProps> = ({ ticker, onTickerChange, persistKey = 'ignition-main-v1', onReady, visible = true }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<VelaWorkspace | null>(null);
   const providerRef = useRef<IgnitionProvider>(new IgnitionProvider());
@@ -206,7 +209,8 @@ export const VelaChart: React.FC<VelaChartProps> = ({ ticker, onTickerChange, pe
       if (act === 'remove') { handles.forEach((h) => h.remove()); flowAutoRemoved = true; }
       else if (act === 'add') { chart.addNativeIndicator(FLOW_TYPE); flowAutoRemoved = false; }
     };
-    const offPanel = panelStore.onChange(syncFlow);
+    const offPanel = panelStore.onChange(() => { if (chartVisible()) syncFlow(); });
+    const offVis = onChartVisible((v) => { if (v) syncFlow(); });
     const offLoad = ws.chart.on('load:end', (e: { timeframe: string; bars: number }) => {
       if (!alive) return;
       syncVolume();
@@ -247,6 +251,7 @@ export const VelaChart: React.FC<VelaChartProps> = ({ ticker, onTickerChange, pe
       alive = false;
       offLoad();
       offPanel();
+      offVis();
       readyRef.current = false;
       ro.disconnect();
       provider.onDemand = null;
@@ -273,7 +278,7 @@ export const VelaChart: React.FC<VelaChartProps> = ({ ticker, onTickerChange, pe
   }, [series, version, demand]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!demand || !displayBars) return;
+    if (!visible || !demand || !displayBars) return;
     const key = marketKey(demand.ticker, demand.tf, demand.session);
     barsStore.set(key, { displayBars, timesMs: displayBars.map((b) => (b.ohlc_valid === false ? null : velaTimeOf(b))) });
     const bars = toVelaBars(displayBars);
@@ -287,10 +292,9 @@ export const VelaChart: React.FC<VelaChartProps> = ({ ticker, onTickerChange, pe
       depthFlipRef.current = !depthFlipRef.current;
       void ws.chart.setMarket({ bars: depthFlipRef.current ? 20001 : 20000 });
     }
-  }, [displayBars, demand]);
+  }, [displayBars, demand, visible]);
 
-  useSyncExternalStore((cb) => panelStore.onChange(cb), () => panelStore.version);
-  const pp = panelStore.get(ticker);
+  const pp = usePanelOf(ticker);   // 只订阅当前标的（其他标的 / 全局刷新不重渲染主图）
   const replay = replayBanner(pp.flow, pp.levels, pp.signals, pp.exposures);
 
   const status = series?.status;

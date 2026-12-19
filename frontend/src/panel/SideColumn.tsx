@@ -40,7 +40,7 @@ export function startDrag(e: React.PointerEvent, cursor: string, onMove: (dx: nu
  * 右侧一列：左缘拖拽改列宽；面板之间横向分隔条改高度比例；每个面板右上角悬浮小工具条
  * （上移 / 下移 / 换列 / 放大 / 折叠）。布局存 localStorage（sideLayout.ts）。
  */
-export const SideColumn: React.FC<{ col: 0 | 1; render: Record<PanelId, () => React.ReactNode> }> = ({ col, render }) => {
+const SideColumnImpl: React.FC<{ col: 0 | 1; render: Record<PanelId, () => React.ReactNode> }> = ({ col, render }) => {
   const l = useSideLayout();
   const slots = l.cols[col];
   const refs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -87,3 +87,6 @@ export const SideColumn: React.FC<{ col: 0 | 1; render: Record<PanelId, () => Re
     </aside>
   );
 };
+
+/** memo：父组件（App）重渲染而本组件 props 未变时跳过。 */
+export const SideColumn = React.memo(SideColumnImpl);

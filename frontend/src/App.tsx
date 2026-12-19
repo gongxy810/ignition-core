@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type { VelaWorkspace } from '@luxalgo/vela/workspace';
 import type { TickerInfo } from './chart/types';
 import { setTickerMeta } from './chart/ignitionProvider';
@@ -9,8 +9,10 @@ import { TopBar } from './panel/TopBar';
 import { MocCard } from './panel/MocCard';
 import { SideColumn } from './panel/SideColumn';
 import { useGlobalPanel, usePanel } from './panel/panelStore';
-import { HeaderBar, type LayoutMode, type ViewName } from './panel/Header';
+import { HeaderBar, useQuotes, type LayoutMode, type ViewName } from './panel/Header';
 import { TickerPicker, isPickerShortcut } from './panel/TickerPicker';
+import { PanelActive } from './panel/workbench';
+import { setChartVisible } from './chart/visibility';
 import { GexByStrike, IvSkew, SignalRadar, StrikeLadder } from './panel/SidePanels';
 import { EmCard } from './panel/EmCard';
 import { FeedPlaybook } from './panel/FeedPlaybook';
@@ -20,7 +22,6 @@ import { UoaView } from './uoa/UoaView';
 import { FlowView } from './flow/FlowView';
 import { VolView } from './vol/VolView';
 import { HeatmapView } from './heatmap/HeatmapView';
-import { usePoll } from './panel/workbench';
 
 /**
  * 工作台（12/11）：顶部 3 层（标题 / 多标的 Tab / 流向汇总与工具栏）+ 主体 Grid：
@@ -40,6 +41,9 @@ function useWide(px = 1600): boolean {
   return w;
 }
 const REFRESH_MS = 30_000;
+
+/** 搜索框打开时才轮询报价（App 顶层不再持有报价状态）。 */
+const LiveTickerPicker: React.FC<Omit<React.ComponentProps<typeof TickerPicker>, 'quotes'>> = (p) => <TickerPicker {...p} quotes={useQuotes()} />;
 
 function useTickers() {
   const [tickers, setTickers] = useState<TickerInfo[] | null>(null);
@@ -101,9 +105,9 @@ export const App: React.FC = () => {
   const [layout, setLayoutS] = useState<LayoutMode>(() => {
     try { return (localStorage.getItem(LAYOUT_KEY) as LayoutMode) || 'standard'; } catch { return 'standard'; }
   });
-  const setLayout = (l: LayoutMode) => { setLayoutS(l); try { localStorage.setItem(LAYOUT_KEY, l); } catch { /* ignore */ } };
+  const setLayout = useCallback((l: LayoutMode) => { setLayoutS(l); try { localStorage.setItem(LAYOUT_KEY, l); } catch { /* ignore */ } }, []);
   const [mocOpen, setMocOpen] = useState<boolean>(() => { try { return localStorage.getItem(MOC_KEY) === '1'; } catch { return false; } });  // 默认收起
-  const toggleMoc = () => setMocOpen((o) => { const n = !o; try { localStorage.setItem(MOC_KEY, n ? '1' : '0'); } catch { /* ignore */ } return n; });
+  const toggleMoc = useCallback(() => setMocOpen((o) => { const n = !o; try { localStorage.setItem(MOC_KEY, n ? '1' : '0'); } catch { /* ignore */ } return n; }), []);
   const [picking, setPicking] = useState(false);
   useEffect(() => {
     const f = (e: KeyboardEvent) => { if (isPickerShortcut(e)) { e.preventDefault(); setPicking(true); } };
@@ -111,35 +115,39 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', f);
   }, []);
   const wide = useWide();
-  const quotes = usePoll(() => api.quotes(), [], 10_000) ?? [];
+  const chartOn = view === 'chart';
+  useEffect(() => { setChartVisible(chartOn); }, [chartOn]);   // 主图被切走：叠加层 / 副图指标暂停
+  const pickTicker = useCallback(() => setPicking(true), []);
   const replayDay = panel.flow?.replay?.day ?? panel.levels?.replay?.day ?? panel.signals?.replay?.day ?? null;
   const showCol1 = layout !== 'chart';
   const showCol2 = layout === 'wide' || (layout === 'standard' && wide);
   const onSymbol = (t: string) => { choose(t); setView('chart'); };
   const [pmFocus, setPmFocus] = useState<string | null>(null);  // 盘前结构台点标的 → 埋伏页打开详情
   const clearFocus = useCallback(() => setPmFocus(null), []);
-  const sideRender = {
+  const { levels, exposures, em, signals, flow } = panel;
+  const sideRender = useMemo(() => ({       // 引用稳定：SideColumn（memo）只在当前标的数据变化时重渲染
     ladder: () => <StrikeLadder ticker={ticker} />,
     skew: () => <IvSkew ticker={ticker} />,
-    gex: () => <GexByStrike ticker={ticker} levels={panel.levels} exposures={panel.exposures} />,
-    em: () => <EmCard em={panel.em} />,
-    radar: () => <SignalRadar signals={panel.signals} flow={panel.flow} />,
-  };
+    gex: () => <GexByStrike ticker={ticker} levels={levels} exposures={exposures} />,
+    em: () => <EmCard em={em} />,
+    radar: () => <SignalRadar signals={signals} flow={flow} />,
+  }), [ticker, levels, exposures, em, signals, flow]);
 
   return (
     <div className="app">
       <HeaderBar view={view} onView={setView} layout={layout} onLayout={setLayout} ticker={ticker}
-        quote={quotes.find((q) => q.ticker === ticker)} signalsToday={panel.signals ? panel.signals.events.length : null}
+        signalsToday={panel.signals ? panel.signals.events.length : null}
         live={wsStatus === 'open'} replayDay={replayDay} moc={global.moc}
-        onPickTicker={() => setPicking(true)} mocOpen={mocOpen} onToggleMoc={toggleMoc} />
-      {picking && <TickerPicker tickers={tickers ?? []} current={ticker} quotes={quotes} onPick={choose} onClose={() => setPicking(false)} />}
-      <div className="view-chart" hidden={view !== 'chart'}>
+        onPickTicker={pickTicker} mocOpen={mocOpen} onToggleMoc={toggleMoc} />
+      {picking && <LiveTickerPicker tickers={tickers ?? []} current={ticker} onPick={choose} onClose={() => setPicking(false)} />}
+      <PanelActive.Provider value={chartOn}>
+      <div className="view-chart" hidden={!chartOn}>
         <TopBar tickers={tickers ?? []} ticker={ticker} onTicker={choose} ws={ws} wsStatus={wsStatus} panel={panel} global={global} />
         <div className="ws-body">
           <div className="ws-main">
             <main className="chart-area">
               {error && !tickers && <div className="banner is-error">后端未连接（{error}），5 秒后重试…</div>}
-              {ready ? <VelaChart ticker={ticker} onTickerChange={choose} onReady={setWs} /> : !error && <div className="banner">加载标的…</div>}
+              {ready ? <VelaChart ticker={ticker} onTickerChange={choose} onReady={setWs} visible={chartOn} /> : !error && <div className="banner">加载标的…</div>}
               {ready && mocOpen && <MocCard moc={global.moc} ticker={mocTicker} />}
             </main>
             {ready && layout !== 'chart' && <FeedPlaybook ticker={ticker} signals={panel.signals} />}
@@ -148,6 +156,7 @@ export const App: React.FC = () => {
           {ready && showCol2 && <SideColumn col={1} render={sideRender} />}
         </div>
       </div>
+      </PanelActive.Provider>
       {view === 'heatmap' && (
         <div className="view-chart">
           {ready ? <HeatmapView ticker={ticker} flow={panel.flow} /> : <div className="banner">{error ? `后端未连接（${error}），5 秒后重试…` : '加载标的…'}</div>}

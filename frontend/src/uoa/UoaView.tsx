@@ -1,11 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../services/api';
 import { liveSocket } from '../services/ws';
 import { DASH, fmtPrice } from '../panel/format';
 import { fmtInt, fmtUsdK, withTimeout } from '../panel/workbench';
 import { etMs } from '../tape/model';
 import {
-  BIAS_COLOR, FILTERS, FLUSH_MS, MAX_CARDS, UoaStore, badgeOf, describe, pass, ringOf, voiWidth,
+  BIAS_COLOR, CARD_EST_H, FILTERS, FLUSH_MS, LEG_EST_H, MAX_CARDS, UoaStore, badgeOf, cardOffsets, describe, pass, ringOf, visibleRange, voiWidth,
   type OpenClose, type UoaCard, type UoaFilter, type UoaLeg, type UoaMsg, type UoaResp,
 } from './model';
 
@@ -53,10 +53,15 @@ const LegRow: React.FC<{ l: UoaLeg }> = ({ l }) => (
   </div>
 );
 
-const Card = React.memo(function Card({ c, open, onToggle }: { c: UoaCard; open: boolean; onToggle: (id: string) => void }) {
+const Card = React.memo(function Card({ c, open, onToggle, onSize }: { c: UoaCard; open: boolean; onToggle: (id: string) => void; onSize?: (id: string, h: number) => void }) {
   const b = badgeOf(c);
+  const ref = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {   // 实测高度（含 3px 间距）回报给虚拟列表；展开 / 折叠后重新测
+    const el = ref.current;
+    if (el && onSize && el.offsetHeight) onSize(c.id, el.offsetHeight + 3);
+  }, [c, open, onSize]);
   return (
-    <div className={`uo-card ${open ? 'is-open' : ''}`} data-id={c.id}>
+    <div ref={ref} className={`uo-card ${open ? 'is-open' : ''}`} data-id={c.id}>
       <button type="button" className="uo-row" aria-expanded={open} onClick={() => onToggle(c.id)}>
         <span className="uo-caret">{open ? '▾' : '▸'}</span>
         <span className="mono">{etMs(c.ts)}</span>
@@ -92,6 +97,23 @@ export const UoaView: React.FC = () => {
   const [meta, setMeta] = useState<Omit<UoaResp, 'cards'> | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const known = useRef<Set<string>>(new Set());
+  // 虚拟滚动（无依赖，参照 TAPE）：只渲染可见卡片 + 上下各 6 张，其余用占位高度撑开滚动条
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const sizes = useRef(new Map<string, number>());
+  const [scroll, setScroll] = useState(0);
+  const [viewH, setViewH] = useState(0);
+  const [sizeVer, setSizeVer] = useState(0);
+  const onSize = useCallback((id: string, h: number) => {
+    if (sizes.current.get(id) !== h) { sizes.current.set(id, h); setSizeVer((v) => v + 1); }
+  }, []);
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(() => setViewH(el.clientHeight));
+    ro.observe(el);
+    setViewH(el.clientHeight);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     let dead = false;
@@ -134,6 +156,16 @@ export const UoaView: React.FC = () => {
 
   const tickers = useMemo(() => { for (const c of cards) known.current.add(c.ticker); return [...known.current].sort(); }, [cards]);
   const toggle = useCallback((id: string) => setToggled((s) => { const n = new Set(s); if (!n.delete(id)) n.add(id); return n; }), []);
+  const isOpen = useCallback((c: UoaCard) => toggled.has(c.id) === fold, [toggled, fold]);
+  const offsets = useMemo(() => cardOffsets(cards.map((c) => c.id), (id, i) => sizes.current.get(id)
+    ?? CARD_EST_H + (isOpen(cards[i]) ? Math.max(1, cards[i].legs.length) * LEG_EST_H + 8 : 0)),
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [cards, isOpen, sizeVer]);
+  const { from, to } = visibleRange(offsets, scroll, viewH);
+  useEffect(() => {   // 测高缓存只留当前列表里的卡片
+    if (sizes.current.size > 2 * MAX_CARDS) { const ids = new Set(cards.map((c) => c.id)); for (const k of sizes.current.keys()) if (!ids.has(k)) sizes.current.delete(k); }
+  }, [cards]);
+  const onScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => setScroll(e.currentTarget.scrollTop), []);
   const mode = (f: boolean) => { setFold(f); setToggled(new Set()); };
   const empty = cards.length ? null
     : err ? `${err}，自动重试中`
@@ -163,9 +195,14 @@ export const UoaView: React.FC = () => {
         <span /><span>TIME (NY)</span><span>标的</span><span>执行</span><span>合约 / 组合</span><span className="r">数量</span>
         <span className="r">净权利金</span><span className="c">净 DELTA</span><span>VOL / OI</span><span>开仓概率</span>
       </div>
-      <div className="uo-list">
-        {empty ? <div className="pnl-empty">{empty}</div>
-          : cards.map((c) => <Card key={c.id} c={c} open={toggled.has(c.id) === fold} onToggle={toggle} />)}
+      <div className="uo-list" ref={listRef} onScroll={onScroll} data-testid="uoa-list">
+        {empty ? <div className="pnl-empty">{empty}</div> : (
+          <>
+            {from > 0 && <div style={{ height: offsets[from] }} aria-hidden="true" />}
+            {cards.slice(from, to).map((c) => <Card key={c.id} c={c} open={isOpen(c)} onToggle={toggle} onSize={onSize} />)}
+            {to < cards.length && <div style={{ height: offsets[cards.length] - offsets[to] }} aria-hidden="true" />}
+          </>
+        )}
       </div>
     </div>
   );

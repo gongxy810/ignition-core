@@ -4,6 +4,7 @@ import type { NativeIndicator, NativeIndicatorContext, RendererLayerArgs } from 
 import { etWallSecToUtcMs } from '../chart/ignitionProvider';
 import { tickerOf } from '../chart/marketStore';
 import { panelStore } from '../panel/panelStore';
+import { chartVisible, onChartVisible } from '../chart/visibility';
 import { dedupeEvents, flowDeltas, fmtPrice, fmtUsdM, gexLookupFrom, levelItems, noSignalText, signalBadge, signalDay, spikeIndexes, type Badge } from '../panel/format';
 import { workstation } from '../styles/tokens';
 import { canvasLayer } from './ema';
@@ -69,20 +70,27 @@ function storeDriven(build: (ctx: NativeIndicatorContext, inputs: Inputs) => voi
     let off: (() => void) | null = null;
     let raf = 0;
     let inputs: Inputs = {};
+    let dirty = false;
+    let offVis: (() => void) | null = null;
     const compute = () => { if (ctx && running) build(ctx, inputs); };
     const schedule = () => {
+      if (!chartVisible()) { dirty = true; return; }   // 主图被切走：不重算，切回时补一次
       if (raf) return;
       raf = requestAnimationFrame(() => { raf = 0; compute(); });
     };
     return {
-      start(c, inp) { ctx = c; inputs = (inp ?? {}) as Inputs; running = true; off = panelStore.onChange(schedule); compute(); },
+      start(c, inp) {
+        ctx = c; inputs = (inp ?? {}) as Inputs; running = true; off = panelStore.onChange(schedule);
+        offVis = onChartVisible((v) => { if (v && dirty) { dirty = false; schedule(); } });
+        compute();
+      },
       onBars: () => compute(),
       onViewport: () => {},
       setInputs: (inp) => { inputs = (inp ?? {}) as Inputs; compute(); },
       suspend() { running = false; ctx?.pushData(undefined); },
       resume() { running = true; compute(); },
       stop() {
-        running = false; ctx?.pushData(undefined); ctx = null; off?.(); off = null;
+        running = false; ctx?.pushData(undefined); ctx = null; off?.(); off = null; offVis?.(); offVis = null;
         if (raf) cancelAnimationFrame(raf);
         raf = 0;
       },

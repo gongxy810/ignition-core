@@ -45,7 +45,7 @@ function useClock(): ReturnType<typeof etNow> {
 }
 
 
-export const TopBar: React.FC<Props> = ({ tickers, ticker, ws, wsStatus, panel, global }) => {
+const TopBarImpl: React.FC<Props> = ({ tickers, ticker, ws, wsStatus, panel, global }) => {
   const st = useChartState(ws);
   const [editAio,setEditAio] = useState<null | boolean>(null);
   const aioOn = st?.indicators.has(AIO_TYPE) ?? false;
@@ -146,3 +146,6 @@ export const TopBar: React.FC<Props> = ({ tickers, ticker, ws, wsStatus, panel, 
     </header>
   );
 };
+
+/** memo：父组件（App）重渲染而本组件 props 未变时跳过。 */
+export const TopBar = React.memo(TopBarImpl);

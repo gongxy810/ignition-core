@@ -1,8 +1,8 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../services/api';
 import { liveSocket } from '../services/ws';
 import { DASH, fmtPrice } from '../panel/format';
-import { fmtInt, fmtUsdK, withTimeout, type FeedFilter } from '../panel/workbench';
+import { PanelActive, fmtInt, fmtUsdK, withTimeout, type FeedFilter } from '../panel/workbench';
 import { FLUSH_MS, LABEL_COLOR, ROW_H, TINT, TapeBuffer, etMs, insertedAbove, rowTint, rowTitle, tagText, windowOf, type TapeBucket, type TapeResp, type TapeRow } from './model';
 
 /**
@@ -44,10 +44,12 @@ export const TimeSales: React.FC<{ ticker: string; filter?: FeedFilter }> = ({ t
   const box = useRef<HTMLDivElement | null>(null);
   const buf = useRef(new TapeBuffer());
   const big = filter === 'big';
+  const active = useContext(PanelActive);
 
   useEffect(() => { setContract(''); }, [ticker]);
 
   useEffect(() => {
+    if (!active) return undefined;   // 主图页被切走：退订 tape 推送、停轮询；切回整段重拉
     let dead = false;
     let day: string | undefined;
     let retry = 0;
@@ -80,7 +82,7 @@ export const TimeSales: React.FC<{ ticker: string; filter?: FeedFilter }> = ({ t
     const flush = window.setInterval(() => setRows(b.flush()), FLUSH_MS); // 没有新数据时引用不变，React 不重绘
     const poll = window.setInterval(() => void load(), POLL_MS);
     return () => { dead = true; off(); offItem(); window.clearInterval(flush); window.clearInterval(poll); window.clearTimeout(retry); };
-  }, [ticker, contract, big]);
+  }, [ticker, contract, big, active]);
 
   const shown = useMemo(() => (filter === 'call' ? rows.filter((r) => r.right === 'C') : filter === 'put' ? rows.filter((r) => r.right === 'P') : rows), [rows, filter]);
 

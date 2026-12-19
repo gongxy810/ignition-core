@@ -82,9 +82,16 @@ const POLL_TICKER_MS = 20_000;
 const POLL_FLOW_MS = 10_000;
 const POLL_GLOBAL_MS = 15_000;
 
+const subscribe = (cb: () => void) => panelStore.onChange(cb);
+
+/** 只订阅一个标的：其他标的 / 全局数据更新时快照引用不变，组件不重渲染（patch 才换新对象）。 */
+export function usePanelOf(ticker: string): TickerPanel {
+  return useSyncExternalStore(subscribe, () => panelStore.get(ticker));
+}
+
 /** 当前标的的面板数据：挂载即拉一次，之后定时刷新 + WS 订阅。 */
 export function usePanel(ticker: string): TickerPanel {
-  useSyncExternalStore((cb) => panelStore.onChange(cb), () => panelStore.version);
+  const data = usePanelOf(ticker);
   useEffect(() => {
     let alive = true;
     const loadSlow = async () => {
@@ -100,12 +107,12 @@ export function usePanel(ticker: string): TickerPanel {
     const off = liveSocket.subscribe([`levels:${ticker}`, `em:${ticker}`, `signals:${ticker}`]);
     return () => { alive = false; window.clearInterval(a); window.clearInterval(b); off(); offHiro(); };
   }, [ticker]);
-  return panelStore.get(ticker);
+  return data;
 }
 
 /** 全局：feed-health / moc。 */
 export function useGlobalPanel(): GlobalPanel {
-  useSyncExternalStore((cb) => panelStore.onChange(cb), () => panelStore.version);
+  const g = useSyncExternalStore(subscribe, () => panelStore.global);
   useEffect(() => {
     let alive = true;
     const load = async () => {
@@ -116,5 +123,5 @@ export function useGlobalPanel(): GlobalPanel {
     const id = window.setInterval(load, POLL_GLOBAL_MS);
     return () => { alive = false; window.clearInterval(id); };
   }, []);
-  return panelStore.global;
+  return g;
 }
