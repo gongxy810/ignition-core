@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import pickle
+import shutil
 import threading
 import time
 from datetime import date, datetime, time as dtime
@@ -23,6 +25,8 @@ from app.timeutil import ET, wall
 
 log = logging.getLogger(__name__)
 CHUNK = 2000
+YIELD_EVERY = 500    # 装载每 500 行让出一次 GIL
+SNAP_S = 600.0       # 实盘日每 10 分钟存一次引擎状态快照（另：停止时存）
 
 
 def _sig() -> str:
@@ -76,7 +80,9 @@ class UoaService:
         self.is_rp = False
         self.ready: set[str] = set()
         self.stats = {"pushed_batches": 0, "pushed_cards": 0, "retracted": 0, "errors": 0, "last_error": None, "max_tick_ms": 0.0,
-                      "load_s": None}
+                      "load_s": None, "snap_loaded": [], "fed": [], "snap_saved_at": None}
+        self._pre: dict[tuple, dict] = {}   # 订单流启动回放旁路预先喂好的状态：(day, t) → {st, cursor, done}
+        self._snap_at = time.monotonic()
 
     # ---------------- 生命周期 ----------------
     def start(self, after: threading.Event | None = None) -> None:
@@ -87,6 +93,8 @@ class UoaService:
         self._stop.set()
         if self._th:
             self._th.join(timeout)
+            if not self._th.is_alive():
+                self._save_states()
 
     def _loop(self, after) -> None:
         end = time.monotonic() + 900
@@ -104,6 +112,8 @@ class UoaService:
                     if time.monotonic() >= next3:
                         next3 = time.monotonic() + 1.0
                     self.stats["max_tick_ms"] = max(self.stats["max_tick_ms"], round((time.perf_counter() - t0) * 1000, 1))
+                    if time.monotonic() - self._snap_at >= SNAP_S:
+                        self._save_states()
             except Exception as e:  # noqa: BLE001
                 self.stats["errors"] += 1
                 self.stats["last_error"] = str(e)[:200]
@@ -143,6 +153,122 @@ class UoaService:
         lookup = None if self.is_rp or self.chain is None else self.chain.delta_lookup
         return _delta(p, tr.spot or self._spot(tr.root, tr.ts_ns), self.s.RATE_R, self.s.div_yield(tr.root), lookup)
 
+    def _live_delta(self, tr) -> float | None:
+        """旁路预喂（当日实盘）用：不依赖 self.day（装载前尚未设定），现价取 hub 报价。"""
+        from types import SimpleNamespace
+        p = SimpleNamespace(ticker=tr.root, expiry=tr.expiry, is_call=tr.is_call, strike=tr.strike, spot=tr.spot, iv=tr.iv,
+                            ts=datetime.fromtimestamp(tr.ts_ns / 1e9, ET))
+        spot = tr.spot
+        if not spot:
+            q = self.hub.latest(f"quote:{tr.root}")
+            try:
+                spot = float(q["quote"]["last_price"]) if q else None
+            except (KeyError, TypeError, ValueError):
+                spot = None
+        lookup = self.chain.delta_lookup if self.chain is not None else None
+        return _delta(p, spot, self.s.RATE_R, self.s.div_yield(tr.root), lookup)
+
+    # ---------------- 引擎状态快照（实盘日：重启只补游标之后的增量） ----------------
+    def _snap_path(self, day: str, t: str) -> Path:
+        return self.s.data_root / "cache" / "uoa_state" / day / f"{t}.pkl"
+
+    def _snap_sig(self) -> str:
+        return f"{_sig()}:{self.s.UOA_MIN_PREMIUM}:{hashlib.sha1(Path(__file__).read_bytes()).hexdigest()[:8]}"
+
+    def _save_states(self) -> int:
+        self._snap_at = time.monotonic()
+        if not self.day or self.is_rp or not self._st:
+            return 0
+        day, cur, sig, n = self.day, self._cursor, self._snap_sig(), 0
+        root = self._snap_path(day, "x").parent
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            for old in sorted((x for x in root.parent.iterdir() if x.is_dir() and x.name < day), reverse=True)[1:]:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError as e:
+            log.warning("异动状态快照目录不可写: %s", e)
+            return 0
+        for t, st in list(self._st.items()):
+            fn, st.eng.delta_of = st.eng.delta_of, None
+            p = self._snap_path(day, t)
+            try:
+                with p.with_suffix(".tmp").open("wb") as f:
+                    pickle.dump({"sig": sig, "day": day, "t": t, "cursor": cur, "st": st}, f, protocol=5)
+                p.with_suffix(".tmp").replace(p)
+                n += 1
+            except (OSError, pickle.PicklingError, TypeError, AttributeError) as e:
+                log.warning("异动状态快照写入失败 %s: %s", t, e)
+            finally:
+                st.eng.delta_of = fn
+            time.sleep(0.001)
+        self.stats["snap_saved_at"] = time.time()
+        return n
+
+    def _load_state(self, day: str, t: str) -> tuple["_State", int] | None:
+        p = self._snap_path(day, t)
+        if not p.is_file():
+            return None
+        try:
+            with p.open("rb") as f:
+                d = pickle.load(f)
+            if d.get("sig") != self._snap_sig() or d.get("day") != day or d.get("t") != t:
+                return None
+            top = int(self.db.query("SELECT MAX(rowid) AS m FROM flow_live")[0]["m"] or 0)
+            if int(d["cursor"]) > top:
+                return None
+            return d["st"], int(d["cursor"])
+        except Exception as e:  # noqa: BLE001
+            log.info("异动状态快照不可用 %s %s: %s", day, t, e)
+            return None
+
+    # ---------------- 订单流启动回放旁路 ----------------
+    def replay_begin(self, day: str, t: str) -> int | None:
+        if day != self.now_fn().astimezone(ET).date().isoformat() or t not in self.tickers:
+            return None
+        if (self.day == day and t in self._st) or (day, t) in self._pre:
+            return None
+        got = self._load_state(day, t)
+        st, cur = got if got else (_State(t, self.s.UOA_MIN_PREMIUM, None), 0)
+        st.eng.delta_of = self._live_delta
+        self._pre[(day, t)] = {"st": st, "cursor": cur, "done": threading.Event(), "n": 0}
+        return cur
+
+    def replay_page(self, day: str, t: str, rows) -> None:
+        pre = self._pre.get((day, t))
+        if pre is None:
+            return
+        st = pre["st"]
+        for rid, row in rows:
+            st.ingest(row)
+            pre["cursor"] = rid
+            pre["n"] += 1
+            if pre["n"] % CHUNK == 0:
+                st.eng.step(st.max_ns - 1_000 * MS)
+                st.eng.step3(st.max_ns - 1_000 * MS)
+            if pre["n"] % YIELD_EVERY == 0:
+                time.sleep(0)
+
+    def replay_end(self, day: str, t: str) -> None:
+        pre = self._pre.get((day, t))
+        if pre is not None:
+            pre["done"].set()
+            self.stats["fed"].append(t)
+
+    def _adopt(self, day: str, is_rp: bool, t: str) -> tuple["_State", int]:
+        """(状态, 已含游标)：旁路预喂 > 当日快照 > 从零。"""
+        if not is_rp:
+            pre = self._pre.pop((day, t), None)
+            if pre is not None:
+                pre["done"].wait(900)
+                pre["st"].eng.delta_of = self._delta_of
+                return pre["st"], pre["cursor"]
+            got = self._load_state(day, t)
+            if got is not None:
+                got[0].eng.delta_of = self._delta_of
+                self.stats["snap_loaded"].append(t)
+                return got
+        return _State(t, self.s.UOA_MIN_PREMIUM, self._delta_of), 0
+
     # ---------------- 装载一天 ----------------
     def _cache_path(self, day: str, t: str) -> Path:
         return self.s.data_root / "cache" / "uoa" / day / f"{t}.json"
@@ -164,6 +290,11 @@ class UoaService:
             self._cursor = int(self.db.query("SELECT MAX(rowid) AS m FROM flow_live")[0]["m"] or 0)
         except Exception:  # noqa: BLE001
             self._cursor = 0
+        if not is_rp:   # 旁路预喂的状态可能已读到更新的行：游标取最大，避免实盘 tick 重复计入
+            for (d, _t), pre in list(self._pre.items()):
+                if d == day:
+                    pre["done"].wait(900)
+                    self._cursor = max(self._cursor, pre["cursor"])
         final = is_rp and datetime.combine(date.fromisoformat(day), dtime(16, 20), ET) <= self.now_fn()
         for t in self.s.warm_order(self.tickers):
             if self._stop.is_set():
@@ -172,12 +303,14 @@ class UoaService:
             if sig and (c := self._read_cache(day, t, sig)) is not None:
                 self._set(t, c["cards"], c["counts"])
                 continue
-            st = self._st[t] = _State(t, self.s.UOA_MIN_PREMIUM, self._delta_of)
-            for i, row in enumerate(self._rows(day, t, self._cursor, is_rp), 1):
+            st, lo = self._adopt(day, is_rp, t)
+            self._st[t] = st
+            for i, row in enumerate(self._rows(day, t, self._cursor, is_rp, lo), 1):
                 st.ingest(row)
                 if i % CHUNK == 0:
                     st.eng.step(st.max_ns - 1_000 * MS)  # 回放按 1 s 水位，乱序余量更大
                     st.eng.step3(st.max_ns - 1_000 * MS)
+                if i % YIELD_EVERY == 0:
                     time.sleep(0.001)  # 让出 GIL
                     if self._stop.is_set():
                         return
@@ -193,11 +326,11 @@ class UoaService:
         self.stats["load_s"] = round(time.monotonic() - t0, 1)
         log.info("异动扫描就绪 %s：%d 张卡片（%.1f s）", day, sum(len(v) for v in self._view.values()), self.stats["load_s"])
 
-    def _rows(self, day: str, t: str, cursor: int, is_rp: bool):
+    def _rows(self, day: str, t: str, cursor: int, is_rp: bool, lo: int = 0):
         n = 0
         try:
-            for r in self.db.iter_query("SELECT payload FROM flow_live WHERE session_date=? AND ticker=? AND rowid<=? ORDER BY rowid",
-                                        (day, t, cursor)):
+            for r in self.db.iter_query("SELECT payload FROM flow_live WHERE session_date=? AND ticker=? AND rowid>? AND rowid<=? "
+                                        "ORDER BY rowid", (day, t, lo, cursor)):
                 n += 1
                 try:
                     yield json.loads(r["payload"])
@@ -205,7 +338,7 @@ class UoaService:
                     continue
         except Exception as e:  # noqa: BLE001  （表不存在等）
             log.debug("flow_live 读取失败 %s %s: %s", t, day, e)
-        if n == 0 and is_rp:
+        if n == 0 and is_rp and lo == 0:
             yield from self.replay._flow_rows(t, day)
 
     def _read_cache(self, day: str, t: str, sig: str) -> dict | None:

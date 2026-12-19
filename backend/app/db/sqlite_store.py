@@ -53,7 +53,8 @@ _STOP = object()
 _PAGEABLE = re.compile(r"^\s*SELECT\s+(?P<cols>.+?)\s+FROM\s+(?P<tbl>\w+)\s+WHERE\s+(?P<where>.+?)"
                        r"(?:\s+ORDER\s+BY\s+rowid\s*)?$", re.I | re.S)
 # -wal 超过此大小 → 紧急 checkpoint(RESTART)；2026-12-16 事故：WAL 被长读事务钉住涨到 33GB
-WAL_EMERGENCY_BYTES = 512 * 1024 * 1024
+WAL_EMERGENCY_BYTES = 256 * 1024 * 1024
+READ_DRAIN_S = 0.25           # 紧急 checkpoint 前最多等本库读者（分页读块）退场的时间；期间新读块排队，checkpoint 后放行
 RESTART_BUSY_MS = 50          # 紧急 checkpoint 等读者 / 写者的上限：期间会占写锁，必须远小于写线程的 busy_timeout
 RESTART_MAX_BACKLOG = 4000    # PASSIVE 之后仍未回写的帧数超过此值（约 16 MB）→ 读者还钉着，RESTART 没有意义
 EMERGENCY_RETRY_S = 10.0      # WAL 超线期间的重试间隔
@@ -74,6 +75,49 @@ def is_lock_error(e: BaseException | None) -> bool:
         return code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
     msg = str(e).lower()
     return "is locked" in msg or "busy" in msg
+
+
+class _ReadGate:
+    """本库只读查询的闸门：紧急 checkpoint 时短暂（<= READ_DRAIN_S + checkpoint 时长）挡住新读块，
+    让 PASSIVE 能把 WAL 全部回写、RESTART 能复位 WAL。12-18 实测：多个线程背靠背分页读，任何时刻总有读快照在，
+    WAL 永远复位不了（峰值 32.7GB、checkpoint 让路 2225 次）。同线程嵌套读不排队（避免自锁）。"""
+
+    def __init__(self):
+        self._c = threading.Condition()
+        self._n = 0
+        self._closing = False
+        self._local = threading.local()
+
+    @contextlib.contextmanager
+    def read(self):
+        depth = getattr(self._local, "depth", 0)
+        with self._c:
+            while self._closing and depth == 0:
+                self._c.wait()
+            self._n += 1
+        self._local.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._local.depth = depth
+            with self._c:
+                self._n -= 1
+                if self._n == 0:
+                    self._c.notify_all()
+
+    def drain(self, timeout: float) -> bool:
+        with self._c:
+            self._closing = True
+            if self._c.wait_for(lambda: self._n == 0, timeout):
+                return True
+            self._closing = False
+            self._c.notify_all()
+            return False
+
+    def release(self) -> None:
+        with self._c:
+            self._closing = False
+            self._c.notify_all()
 
 
 @dataclass
@@ -123,6 +167,7 @@ class SqliteStore:
         self.lock_retries = LOCK_RETRIES
         self.lock_backoff_s = LOCK_BACKOFF_S
         self.busy_timeout_ms = 5000
+        self._gate = _ReadGate()
         self.txn = 0  # 写事务序号（含重试）：任务函数据此判断自己是否处在同一个事务里
 
     # ---------------- 生命周期 ----------------
@@ -302,6 +347,7 @@ class SqliteStore:
         """PASSIVE checkpoint：不拿写锁、不等读者。-wal 超过紧急线时再尝试一次极短等待的 RESTART（让写线程下次从头复用 WAL）；
         有读者钉着 / 写者正忙就立刻让出，由 _checkpoint_loop 在 EMERGENCY_RETRY_S 后重试，绝不阻塞实时写入。"""
         size = self._note_wal()
+        gated = size > self.wal_emergency_bytes and self._gate.drain(READ_DRAIN_S)
         con = sqlite3.connect(self.path, isolation_level=None, timeout=RESTART_BUSY_MS / 1000)
         try:
             con.execute(f"PRAGMA busy_timeout={RESTART_BUSY_MS}")
@@ -323,6 +369,8 @@ class SqliteStore:
             return r
         finally:
             con.close()
+            if gated:
+                self._gate.release()
 
     def _checkpoint_loop(self) -> None:
         due = time.monotonic() + self.checkpoint_interval_s
@@ -354,7 +402,8 @@ class SqliteStore:
 
     def query(self, sql: str, params: Iterable | None = None) -> list[sqlite3.Row]:
         """同步读（在工作线程里调用）。"""
-        return self._reader().execute(sql, tuple(params or ())).fetchall()
+        with self._gate.read():
+            return self._reader().execute(sql, tuple(params or ())).fetchall()
 
     def iter_query(self, sql: str, params: Iterable | None = None, chunk: int = 5000):
         """同步分块读（工作线程里调用，大表不一次性 fetchall）。
@@ -366,17 +415,19 @@ class SqliteStore:
         params = tuple(params or ())
         m = _PAGEABLE.match(sql)
         if not m or re.search(r"\bLIMIT\b|\bGROUP\s+BY\b|\bJOIN\b|\bORDER\s+BY\b", m["where"], re.I):
-            cur = self._reader().execute(sql, params)
-            while True:
-                rows = cur.fetchmany(chunk)
-                if not rows:
-                    return
-                yield from rows
+            with self._gate.read():
+                cur = self._reader().execute(sql, params)
+                while True:
+                    rows = cur.fetchmany(chunk)
+                    if not rows:
+                        return
+                    yield from rows
         paged = (f"SELECT rowid AS __rid, {m['cols']} FROM {m['tbl']} WHERE ({m['where']}) AND rowid>? "
                  f"ORDER BY rowid LIMIT ?")
         last = -1
         while True:
-            rows = self._reader().execute(paged, params + (last, chunk)).fetchall()
+            with self._gate.read():
+                rows = self._reader().execute(paged, params + (last, chunk)).fetchall()
             if not rows:
                 return
             last = rows[-1]["__rid"]

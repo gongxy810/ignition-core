@@ -8,12 +8,16 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
+import pickle
+import shutil
 import threading
 from collections import deque
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 
@@ -27,6 +31,22 @@ WAIT_S = 1.5        # 请求最多等预热 1.5 s，之后返回 warming（不�
 REFRESH_S = 2.0     # 当日簿增量刷新间隔
 RECENT_MAX = 60_000
 TAIL_MAX = 1_000
+YIELD_EVERY = 500    # 预热 / 增量读每 500 行让出一次 GIL
+SNAP_S = 600.0       # 当日簿每 10 分钟存一次快照（另：停止时存；回放日簿载入完成即存）
+SNAP_KEEP_DAYS = 2   # 快照目录保留最近 2 个交易日
+SNAP_CHUNK = 50_000  # by_uid 每块条数（块间让出 GIL）
+
+
+def _tape_sig() -> str:
+    """逐笔簿快照口径签名：方向分类 / 统计 / 簿结构源码一变，旧快照作废（全量重建）。"""
+    import app.engine.aggressor as ag
+    import app.engine.orderflow as of
+    import app.engine.tape as tp
+    h = hashlib.sha1()
+    for m in (ag, of, tp):
+        h.update(Path(m.__file__).read_bytes())
+    h.update(Path(__file__).read_bytes())
+    return h.hexdigest()[:12]
 
 
 def _empty(t: str, warming: bool, extra: dict) -> dict:
@@ -50,7 +70,7 @@ class _Book:
         self.tail: deque = deque(maxlen=TAIL_MAX)
         self.big: deque = deque(maxlen=TAIL_MAX)
         self.last: dict = {}
-        self.by_uid: dict[str, tuple] = {}   # aggregate_id → (strike, is_call, price, size, seq, 统计键, 合约统计) 当前有效行
+        self.by_uid: dict[str, tuple] = {}   # aggregate_id → (strike, is_call, price, size, seq, 统计键, 合约代码) 当前有效行
         self.seqs: dict[int, int] = {}        # id(Print) → seq（仅窗口内对象）
         self.seq = 0
         self.replaced = 0
@@ -84,7 +104,7 @@ class _Book:
             old = self.by_uid.get(p.uid)
             if old is not None:  # 同一 aggregate_id 修订：整行替换，累计按差值（先减旧行再加新行）
                 _undo(self.agg, old)
-                for st in (self.tag_stats, old[6]):
+                for st in (self.tag_stats, self.contract_stats.setdefault(old[6], {})):
                     _stat(st, old[5], old[2], old[3], -1)
                 self.replaced += 1
             else:
@@ -94,7 +114,7 @@ class _Book:
             cst = self.contract_stats.setdefault(p.contract, {})
             _stat(self.tag_stats, key, p.price, p.size, 1)
             _stat(cst, key, p.price, p.size, 1)
-            self.by_uid[p.uid] = (p.strike, p.is_call, p.price, p.size, self.seq, key, cst)  # 紧凑：只留撤销所需
+            self.by_uid[p.uid] = (p.strike, p.is_call, p.price, p.size, self.seq, key, p.contract)  # 紧凑：只留撤销所需
             self.seqs[id(p)] = self.seq
             add_print(self.agg, p)
             self.recent.append(p)
@@ -105,6 +125,57 @@ class _Book:
             if len(self.seqs) > 4 * (RECENT_MAX + 2 * TAIL_MAX):  # 清理已滑出窗口的对象（摊销）
                 live = {id(q) for q in self.recent} | {id(y[0]) for y in self.tail} | {id(y[0]) for y in self.big}
                 self.seqs = {k: v for k, v in self.seqs.items() if k in live}
+
+    # ---------------- 快照（重启只补游标之后的增量） ----------------
+    def dump(self, f, sig: str) -> None:
+        """调用方持 _refresh（无并发增量）。锁内只做浅拷贝，序列化在锁外分块进行。"""
+        with self.lock:
+            head = {"sig": sig, "t": self.t, "day": self.day, "is_rp": self.is_rp, "cursor": self.cursor, "n": self.n,
+                    "seq": self.seq, "replaced": self.replaced, "agg": {k: dict(v) for k, v in self.agg.items()},
+                    "recent": list(self.recent), "tags": list(self.tags), "tail": list(self.tail), "big": list(self.big),
+                    "last": dict(self.last), "tag_stats": {k: list(v) for k, v in self.tag_stats.items()},
+                    "contract_stats": {c: {k: list(v) for k, v in d.items()} for c, d in self.contract_stats.items()}}
+            seqs = self.seqs
+            head["seq_recent"] = [seqs.get(id(p)) for p in head["recent"]]
+            head["seq_tail"] = [seqs.get(id(x[0])) for x in head["tail"]]
+            head["seq_big"] = [seqs.get(id(x[0])) for x in head["big"]]
+            by_uid = dict(self.by_uid)
+        items = list(by_uid.items())
+        head["chunks"] = -(-len(items) // SNAP_CHUNK)
+        pickle.dump(head, f, protocol=5)
+        for i in range(0, len(items), SNAP_CHUNK):
+            f.write(pickle.dumps(items[i:i + SNAP_CHUNK], protocol=5))
+            time.sleep(0.001)
+
+    def restore(self, f, sig: str) -> bool:
+        head = pickle.load(f)
+        if head.get("sig") != sig or head.get("t") != self.t or head.get("day") != self.day:
+            return False
+        by_uid: dict = {}
+        for _ in range(int(head["chunks"])):
+            by_uid.update(pickle.load(f))
+            time.sleep(0)
+        seqs: dict[int, int] = {}
+        for objs, sq, get in ((head["recent"], head["seq_recent"], lambda o: o), (head["tail"], head["seq_tail"], lambda o: o[0]),
+                              (head["big"], head["seq_big"], lambda o: o[0])):
+            for o, v in zip(objs, sq):
+                if v is not None:
+                    seqs[id(get(o))] = v
+        with self.lock:
+            self.cursor, self.n, self.seq, self.replaced = int(head["cursor"]), head["n"], head["seq"], head["replaced"]
+            self.agg, self.last, self.tag_stats, self.contract_stats = head["agg"], head["last"], head["tag_stats"], head["contract_stats"]
+            self.recent = deque(head["recent"], maxlen=RECENT_MAX)
+            self.tags = deque(head["tags"], maxlen=RECENT_MAX)
+            self.tail = deque(head["tail"], maxlen=TAIL_MAX)
+            self.big = deque(head["big"], maxlen=TAIL_MAX)
+            self.by_uid, self.seqs = by_uid, seqs
+        return True
+
+    def restore_from(self, o: "_Book") -> None:
+        with self.lock:
+            for k in ("cursor", "n", "seq", "replaced", "agg", "last", "tag_stats", "contract_stats", "recent", "tags", "tail",
+                      "big", "by_uid", "seqs"):
+                setattr(self, k, getattr(o, k))
 
     def snap(self, name: str) -> list:
         """只返回仍有效的行（被同 aggregate_id 新行替换掉的旧行剔除）。"""
@@ -195,6 +266,11 @@ class TapeService:
         self._lock = threading.Lock()
         self._books: dict[tuple, _Book] = {}
         self._surf_cache: dict[tuple, dict] = {}
+        self._sig: str | None = None
+        self._saved: dict[tuple, int] = {}      # (t, day) → 最近一次快照的游标
+        self._fed: set[tuple] = set()           # 由订单流启动回放旁路喂数的簿
+        self._stop = threading.Event()
+        self.snap_stats = {"loaded": [], "saved": 0, "last_save_s": None, "fed": []}
 
     # ---------------- 逐笔来源：增量内存簿（启动预热，之后只读 rowid 游标之后的新行） ----------------
     def _book(self, t: str, day: str, is_rp: bool, wait: float | None = None) -> "_Book":
@@ -226,9 +302,130 @@ class TapeService:
                 bk.release_refresh()
         return bk
 
+    # ---------------- 快照 ----------------
+    def sig(self) -> str:
+        if self._sig is None:
+            self._sig = _tape_sig()
+        return self._sig
+
+    def _snap_dir(self) -> Path | None:
+        root = getattr(self.s, "data_root", None)
+        return Path(root) / "cache" / "tape" if root else None
+
+    def _snap_path(self, t: str, day: str) -> Path | None:
+        d = self._snap_dir()
+        return d / day / f"{t}.pkl" if d else None
+
+    def _restore(self, bk: "_Book") -> bool:
+        p = self._snap_path(bk.t, bk.day)
+        if p is None or not p.is_file():
+            return False
+        try:
+            with p.open("rb") as f:
+                fresh = _Book(bk.t, bk.day, bk.is_rp)
+                if not fresh.restore(f, self.sig()):
+                    return False
+            top = self.replay.db.query("SELECT MAX(rowid) AS m FROM flow_live")[0]["m"] or 0
+            if fresh.cursor > top:       # 库被替换 / 回退：游标无效
+                return False
+            bk.restore_from(fresh)
+            self._saved[(bk.t, bk.day)] = bk.cursor
+            self.snap_stats["loaded"].append(f"{bk.t}@{bk.day}")
+            return True
+        except Exception as e:  # noqa: BLE001  （损坏 / 旧格式）
+            log.info("逐笔簿快照不可用 %s %s: %s", bk.t, bk.day, e)
+            return False
+
+    def save_book(self, bk: "_Book", *, force: bool = False) -> bool:
+        p = self._snap_path(bk.t, bk.day)
+        if p is None or not bk.ready.is_set() or bk.error or bk.n == 0:
+            return False
+        if not force and self._saved.get((bk.t, bk.day)) == bk.cursor:
+            return False
+        if not bk._refresh.acquire(timeout=30):
+            return False
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            t0 = time.monotonic()
+            with tmp.open("wb") as f:
+                bk.dump(f, self.sig())
+            tmp.replace(p)
+            self._saved[(bk.t, bk.day)] = bk.cursor
+            self.snap_stats["saved"] += 1
+            self.snap_stats["last_save_s"] = round(time.monotonic() - t0, 2)
+            self._prune(bk.day)
+            return True
+        except OSError as e:
+            log.warning("逐笔簿快照写入失败 %s %s: %s", bk.t, bk.day, e)
+            return False
+        finally:
+            bk._refresh.release()
+
+    def _prune(self, day: str) -> None:
+        d = self._snap_dir()
+        with contextlib.suppress(OSError):
+            olds = sorted((x for x in d.iterdir() if x.is_dir() and x.name < day), reverse=True)
+            for old in olds[SNAP_KEEP_DAYS - 1:]:
+                shutil.rmtree(old, ignore_errors=True)
+
+    def save_all(self) -> int:
+        with self._lock:
+            books = list(self._books.values())
+        return sum(self.save_book(bk) for bk in books)
+
+    def _saver(self) -> None:
+        while not self._stop.wait(SNAP_S):
+            try:
+                self.save_all()
+            except Exception as e:  # noqa: BLE001
+                log.warning("逐笔簿定时快照失败: %s", e)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.save_all()
+
+    # ---------------- 订单流启动回放旁路（同一次 json.loads） ----------------
+    def replay_begin(self, day: str, t: str) -> int | None:
+        """只接当日核心标的：认领簿（之后的请求不再另起预热线程），先载快照，返回游标；已被认领 → None。"""
+        today = self.now_fn().astimezone(ET).date().isoformat()
+        if day != today or t not in self.s.WARM_TICKERS:
+            return None
+        key = (t, day)
+        with self._lock:
+            bk = self._books.get(key)
+            if bk is None:
+                bk = self._books[key] = _Book(t, day, False)
+        if not bk.claim():
+            return None
+        self._restore(bk)
+        self._fed.add(key)
+        return bk.cursor
+
+    def replay_page(self, day: str, t: str, rows) -> None:
+        bk = self._books.get((t, day))
+        if bk is None or (t, day) not in self._fed:
+            return
+        for i, (rid, row) in enumerate(rows, 1):
+            bk.add(row)
+            bk.cursor = rid
+            if i % YIELD_EVERY == 0:
+                time.sleep(0)
+
+    def replay_end(self, day: str, t: str) -> None:
+        bk = self._books.get((t, day))
+        if bk is None or (t, day) not in self._fed:
+            return
+        self._fed.discard((t, day))
+        bk.refreshed = 0.0                 # 下次访问立刻补读旁路结束后的增量
+        bk.ready.set()
+        self.snap_stats["fed"].append(f"{t}@{day}")
+        threading.Thread(target=self.save_book, args=(bk,), name=f"tape-snap-{t}", daemon=True).start()
+
     def _load(self, bk: "_Book") -> None:
         try:
-            n = self._ingest_sql(bk)
+            self._restore(bk)
+            n = self._ingest_sql(bk) + bk.n
             if n == 0:  # flow_live 没有这一天 → lake flow_events（回放日）
                 for r in self.replay._flow_rows(bk.t, bk.day):
                     bk.add(r)
@@ -238,6 +435,8 @@ class TapeService:
         finally:
             bk.refreshed = time.monotonic()
             bk.ready.set()
+        if bk.is_rp and not bk.error:          # 回放日簿不会再变：载入完成即存
+            self.save_book(bk)
 
     def _ingest_sql(self, bk: "_Book") -> int:
         db = self.replay.db
@@ -252,7 +451,7 @@ class TapeService:
                 except (TypeError, ValueError):
                     continue
                 n += 1
-                if n % 5000 == 0:
+                if n % YIELD_EVERY == 0:
                     time.sleep(0)  # 低优先级：让出 GIL，接口 / 事件循环不被预热卡住
         except Exception as e:  # noqa: BLE001  （表不存在等）
             log.debug("flow_live 读取失败 %s %s: %s", bk.t, bk.day, e)
@@ -283,6 +482,7 @@ class TapeService:
             log.info("逐笔簿预热完成 %s（%.1f s）；其余标的按需加载", ",".join(core), time.monotonic() - t0)
             self.warmed.set()
         threading.Thread(target=run, name="tape-warm", daemon=True).start()
+        threading.Thread(target=self._saver, name="tape-snap", daemon=True).start()
 
     def prints(self, t: str):
         """(day, book | None, is_replay, warming)。"""

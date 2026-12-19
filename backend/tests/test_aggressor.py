@@ -220,7 +220,7 @@ async def test_endpoint_and_ws_push(settings):
     today = now.date().isoformat()
 
     def put(rows):
-        con.executemany("INSERT OR REPLACE INTO flow_live VALUES(?,?,?,?,?)",
+        con.executemany("INSERT OR REPLACE INTO flow_live(aggregate_id,session_date,ticker,occurred_at,payload) VALUES(?,?,?,?,?)",
                         [(r["aggregate_id"], today, "SPY", r["occurred_at"], json.dumps(r)) for r in rows])
         con.commit()
     put([_row(1, 1.2, day=now), _row(2, 0.9, day=now)])

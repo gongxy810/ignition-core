@@ -340,6 +340,9 @@ class FlowPanelService:
         return fp.gauge(cur, days)
 
     def view(self, key: str, *, window: int = 0, otm_only: bool = False) -> dict:
+        ensure = getattr(self.flow, "ensure", None)
+        if ensure is not None:          # 订单流非核心标的按需加载：打开面板即触发成员标的预热
+            ensure(*self.members(key))
         ck = (key, window, otm_only, self.day, self.replay.active(), self.replay.day)
         with self._view_lock:
             hit = self._view_cache.get(ck)

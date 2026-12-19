@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import itertools
@@ -31,7 +32,55 @@ log = logging.getLogger(__name__)
 
 FLOW_DDL = ("CREATE TABLE IF NOT EXISTS flow_live (aggregate_id TEXT PRIMARY KEY, session_date TEXT NOT NULL, "
             "ticker TEXT NOT NULL, occurred_at TEXT NOT NULL, payload TEXT NOT NULL)",
-            "CREATE INDEX IF NOT EXISTS ix_flow_live_day ON flow_live(session_date, ticker)")
+            "CREATE INDEX IF NOT EXISTS ix_flow_live_day ON flow_live(session_date, ticker)",
+            "CREATE TABLE IF NOT EXISTS flow_live_meta (k TEXT PRIMARY KEY, v TEXT)")
+# has_sweep 列（扫单代理走索引，不再全表 LIKE）：旧库 ADD COLUMN 是瞬时的；部分索引 + 近日回填在后台写线程分块做
+SWEEP_LIKE = '%"has_sweep": true%'
+SWEEP_INDEX = "CREATE INDEX IF NOT EXISTS ix_flow_live_sweep ON flow_live(session_date, ticker) WHERE has_sweep=1"
+SWEEP_BACKFILL_DAYS = 2      # 回填最近 N 个交易日（扫单代理只看当日 / 回放日）
+SWEEP_BACKFILL_SPAN = 50_000  # 每个写任务覆盖的 rowid 跨度（单任务 ~1 s 内，不长时间占写锁）
+
+
+def ensure_flow_schema(con) -> None:
+    for sql in FLOW_DDL:
+        con.execute(sql)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(flow_live)")}
+    if "has_sweep" not in cols:
+        con.execute("ALTER TABLE flow_live ADD COLUMN has_sweep INTEGER DEFAULT 0")
+
+
+def sweep_ready_from(store) -> str | None:
+    """has_sweep 列已可靠的最早交易日（>= 该日的行都已回填 / 写入时填好）；None = 迁移未完成，调用方退回 LIKE。"""
+    try:
+        r = store.query("SELECT v FROM flow_live_meta WHERE k='has_sweep_from'")
+        return r[0]["v"] if r else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def migrate_has_sweep(store, *, build_index: bool = True) -> None:
+    """后台：回填最近 SWEEP_BACKFILL_DAYS 个交易日的 has_sweep（按 rowid 分块，每块一个写任务），再建部分索引。
+    回填期间 flow 写入照常（写线程串行，块与块之间插队）。完成后写 meta，扫单代理从此只走 has_sweep=1。"""
+    if sweep_ready_from(store) is None:
+        days = [r["d"] for r in store.query("SELECT DISTINCT session_date AS d FROM flow_live "
+                                            "WHERE session_date >= date('now','-10 day') ORDER BY d DESC")][:SWEEP_BACKFILL_DAYS]
+        for d in days:
+            r = store.query("SELECT MIN(rowid) AS a, MAX(rowid) AS b FROM flow_live WHERE session_date=?", (d,))[0]
+            if r["a"] is None:
+                continue
+            for lo in range(int(r["a"]), int(r["b"]) + 1, SWEEP_BACKFILL_SPAN):
+                hi = lo + SWEEP_BACKFILL_SPAN - 1
+                store.submit(lambda c, lo=lo, hi=hi, d=d: c.execute(
+                    "UPDATE flow_live SET has_sweep=1 WHERE rowid BETWEEN ? AND ? AND session_date=? AND has_sweep=0 "
+                    "AND payload LIKE ?", (lo, hi, d, SWEEP_LIKE))).result()
+                time.sleep(0.05)
+        start = min(days) if days else datetime.now(ET).date().isoformat()
+        store.submit(lambda c: c.execute("INSERT OR REPLACE INTO flow_live_meta(k, v) VALUES('has_sweep_from', ?)", (start,))).result()
+        log.info("flow_live.has_sweep 回填完成：%s 起", start)
+    if build_index:
+        t0 = time.monotonic()
+        store.submit(lambda c: c.execute(SWEEP_INDEX)).result()
+        log.info("flow_live 扫单部分索引就绪（%.1f s）", time.monotonic() - t0)
 _STOP = object()
 
 
@@ -55,6 +104,21 @@ BOOT_REFILL_WAIT_S = 60.0   # 启动时等补录入库的上限
 SNAP_CHUNK = 5000           # 引擎快照每块的条数
 SNAP_YIELD_S = 0.001        # 块间让出 GIL
 GAP_ALERT_S = 180.0   # 盘中全标的 3 分钟没有任何成交 = 断流（WS 断线 / 进程停摆 / 重启空窗），不是「真实 0 净流」
+
+
+
+def run_sweep_migration(store, in_rth, stop=None, poll_s: float = 300.0) -> None:
+    """后台线程：先回填（分块，盘中也可做），部分索引的一次性全表扫描只在非交易时段建（盘中会占写线程数分钟）。"""
+    try:
+        migrate_has_sweep(store, build_index=False)
+        while in_rth():
+            if stop is not None and stop.wait(poll_s):
+                return
+            if stop is None:
+                time.sleep(poll_s)
+        migrate_has_sweep(store, build_index=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning("flow_live has_sweep 迁移失败（扫单代理继续用 LIKE）: %s", e)
 
 
 class OrderflowService:
@@ -91,6 +155,15 @@ class OrderflowService:
         self._boot_last = None
         self._live_last = None             # 全标的最新一笔成交时间（含启动回放的尾部），用来发现 ≥ GAP_ALERT_S 的断档
         self.on_live = None  # callable(ts)：实时（非回放）成交到达，用于回放 → 实盘无缝切换
+        # 非核心标的按需加载（lazy）：启动只回放核心标的；其余标的的实时行照常入库但不进引擎，
+        # 第一次 snapshot(t) 请求时在工作线程里分页回放当日（与实时处理交错），回放完成后转为实时累计。
+        self.lazy = False
+        self._hot: set[str] = set()
+        self._want: set[str] = set()
+        self._warming: dict[str, dict] = {}
+        # 启动回放旁路（同一次 json.loads 喂给逐笔簿 / 异动扫描，不再各自全表重读）：
+        # 监听者实现 replay_begin(day, t) -> 游标 | None、replay_page(day, t, [(rowid, row)])、replay_end(day, t, 末游标)
+        self.replay_listeners: list = []
 
     def _latest_spot(self, ticker: str, ts) -> float | None:
         """成交行没带标的价（SPX）时：用最新指数 / 正股报价（hub quote:{T}，SPX 来自夜航社指数推送）。"""
@@ -102,10 +175,12 @@ class OrderflowService:
         return v if v and v > 0 else None
 
     def ensure_schema(self):
-        return self.store.submit(lambda c: [c.execute(s) for s in FLOW_DDL]) if self.store else None
+        return self.store.submit(ensure_flow_schema) if self.store else None
 
-    def start(self, replay_today: bool = True, core: list[str] | None = None) -> None:
+    def start(self, replay_today: bool = True, core: list[str] | None = None, lazy: bool = False) -> None:
         self._core = core or []
+        self.lazy = bool(lazy and self._core)
+        self._hot = set(self._core)
         self._th = threading.Thread(target=self._loop, args=(replay_today,), name="orderflow", daemon=True)
         self._th.start()
 
@@ -119,8 +194,19 @@ class OrderflowService:
         self._q.put(rows)
 
     def snapshot(self, ticker: str) -> dict | None:
+        self.ensure(ticker)
         with self._lock:
             return self._cache.get(ticker)
+
+    def ensure(self, *tickers: str) -> None:
+        """按需加载：冷标的登记到待预热集合（工作线程分页回放）。O(1)，任何线程可调。"""
+        if self.lazy:
+            for t in tickers:
+                if t in self.tickers and t not in self._hot:
+                    self._want.add(t)
+
+    def is_hot(self, t: str) -> bool:
+        return not self.lazy or t in self._hot
 
     # ---------------- 工作线程 ----------------
     def _roll_day(self, day: str) -> None:
@@ -145,6 +231,16 @@ class OrderflowService:
             if self._day is None or day > self._day:
                 self._roll_day(day)
             if day < self._day:
+                continue
+            if persist and self.lazy and p.ticker not in self._hot:
+                w = self._warming.get(p.ticker)
+                if w is not None:            # 正在预热：先排队，回放追平后按到达顺序处理（入库也在那时）
+                    w["pending"].append(row)
+                    continue
+                self._note_live(p.ts)        # 冷标的：只入库，不进引擎
+                if self.on_live is not None:
+                    self.on_live(p.ts)
+                to_store.append((p.uid, day, p.ticker, p.ts.isoformat(), json.dumps(row, default=str)))
                 continue
             self.engine.q = self.q_of(p.ticker)
             if self.sink is None:
@@ -271,11 +367,19 @@ class OrderflowService:
     @staticmethod
     def _write_flow(con, rows):
         # One SQLite step per page, preserving arrival order for revisions.
-        prefix = "INSERT OR REPLACE INTO flow_live(aggregate_id,session_date,ticker,occurred_at,payload) VALUES "
+        # has_sweep 由 payload 原文派生（与旧 LIKE 判据逐字一致；补录文件里的旧 5 元组同样适用）
+        prefix = "INSERT OR REPLACE INTO flow_live(aggregate_id,session_date,ticker,occurred_at,payload,has_sweep) VALUES "
         for i in range(0, len(rows), 128):
             page = rows[i:i + 128]
-            con.execute(prefix + ",".join(["(?,?,?,?,?)"] * len(page)),
-                        [value for row in page for value in row])
+            sql = prefix + ",".join(["(?,?,?,?,?,?)"] * len(page))
+            vals = [value for row in page for value in (*row[:5], 1 if '"has_sweep": true' in row[4] else 0)]
+            try:
+                con.execute(sql, vals)
+            except sqlite3.OperationalError as e:
+                if "has_sweep" not in str(e):
+                    raise
+                ensure_flow_schema(con)          # 旧表还没迁移（未走 ensure_schema）：就地补列后重试
+                con.execute(sql, vals)
         return len(rows)
 
     # ---------------- 引擎快照（核心标的）：启动时载入 + 只补 rowid 之后的增量 ----------------
@@ -362,23 +466,39 @@ class OrderflowService:
         except Exception as e:  # noqa: BLE001
             log.warning("flow 快照保存失败: %s", e)
 
-    def _replay_batches(self, day, ticker, cursor):
-        # One SQLite/Python handoff per page instead of one GIL reacquire per row.
+    def _page(self, day, ticker, cursor) -> tuple[int | None, list[tuple[int, dict]]]:
+        """一页 (末 rowid, [(rowid, row)])；一次 SQLite → Python 交接，而不是逐行抢 GIL。"""
+        page = self.store.query(
+            "SELECT max(id) AS last_id, json_group_array(json_array(id, payload)) AS batch FROM "
+            "(SELECT rowid AS id, payload FROM flow_live WHERE session_date=? AND ticker=? "
+            "AND rowid>? ORDER BY rowid LIMIT ?)", (day, ticker, cursor, REPLAY_CHUNK))[0]
+        if page["last_id"] is None:
+            return None, []
+        out = []
+        for rid, raw in json.loads(page["batch"]):
+            try:
+                out.append((rid, json.loads(raw)))
+            except (TypeError, ValueError):
+                continue
+        return page["last_id"], out
+
+    def _replay_batches(self, day, ticker, cursor, listeners=None):
+        """listeners = [(监听者, 其游标)]：同一页解析结果按各自游标分发（游标之后的行），自身只处理 rowid > cursor 的行。"""
+        own = cursor
+        lo = min([cursor, *(c for _, c in listeners or ())])
         while True:
-            page = self.store.query(
-                "SELECT max(id) AS last_id, json_group_array(payload) AS batch FROM "
-                "(SELECT rowid AS id, payload FROM flow_live WHERE session_date=? AND ticker=? "
-                "AND rowid>? ORDER BY rowid LIMIT ?)", (day, ticker, cursor, REPLAY_CHUNK))[0]
-            if page["last_id"] is None:
+            last, rows = self._page(day, ticker, lo)
+            if last is None:
                 return
-            cursor = page["last_id"]
-            batch = []
-            for raw in json.loads(page["batch"]):
-                try:
-                    batch.append(json.loads(raw))
-                except (TypeError, ValueError):
-                    continue
-            yield batch
+            lo = last
+            for ln, c in listeners or ():
+                part = [x for x in rows if x[0] > c]
+                if part:
+                    try:
+                        ln.replay_page(day, ticker, part)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("回放旁路 %s 失败: %s", type(ln).__name__, e)
+            yield [r for rid, r in rows if rid > own]
 
     def _drain_ready(self, ready, pending):
         # Never ingest a new print before its own ticker's historical tail.
@@ -395,7 +515,7 @@ class OrderflowService:
                 t = str(row.get("ticker") or "").upper()
                 if t == "SPXW":
                     t = "SPX"
-                if t in ready:
+                if t in ready or (self.lazy and t not in self._hot):   # 冷标的：直接走「只入库」
                     live.append(row)
                 else:
                     pending.setdefault(t, []).append(row)
@@ -410,7 +530,7 @@ class OrderflowService:
         leftover = self._boot_refill()
         day = datetime.now(ET).date().isoformat()
         core = [t for t in (core or []) if t in self.tickers]
-        order = core + [t for t in self.tickers if t not in core]
+        order = core + ([] if self.lazy else [t for t in self.tickers if t not in core])
         total, t0 = 0, time.monotonic()
         ready, pending = set(), {}
         self._replay_pending = pending
@@ -423,15 +543,29 @@ class OrderflowService:
                 if self.sink is not None:
                     tf = self.engine.flows[t]
                     self.sink.on_seed(day, t, tf.contrib.values(), tf.last_ts)
-            for buf in self._replay_batches(day, t, cursor or 0):
-                self._process(buf, persist=False)
-                total += len(buf)
-                if ready:
-                    self._drain_ready(ready, pending)
-                    if time.monotonic() >= next_pub:
-                        self._publish(ready)
-                        next_pub = time.monotonic() + self.publish_s
-                time.sleep(0)
+            lns = []
+            for ln in self.replay_listeners:
+                try:
+                    c = ln.replay_begin(day, t)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("回放旁路 %s 启动失败: %s", type(ln).__name__, e)
+                    c = None
+                if c is not None:
+                    lns.append((ln, int(c)))
+            try:
+                for buf in self._replay_batches(day, t, cursor or 0, lns):
+                    self._process(buf, persist=False)
+                    total += len(buf)
+                    if ready:
+                        self._drain_ready(ready, pending)
+                        if time.monotonic() >= next_pub:
+                            self._publish(ready)
+                            next_pub = time.monotonic() + self.publish_s
+                    time.sleep(0)
+            finally:
+                for ln, _ in lns:
+                    with contextlib.suppress(Exception):
+                        ln.replay_end(day, t)
             ready.add(t)
             if t in pending:
                 self._process(pending.pop(t), persist=True)
@@ -461,6 +595,42 @@ class OrderflowService:
             self.hub.publish_threadsafe(f"flow:{t}", {"type": "flow", "ticker": t, "hiro": snap["hiro"],
                                                       "tide": snap["tide"], "point": last})
 
+    def _warm_step(self) -> bool:
+        """按需预热推进一页（工作线程）。返回 True = 还有活要干（主循环不阻塞等队列）。"""
+        if not self.lazy or self.store is None:
+            return False
+        if not self._warming:
+            todo = sorted(self._want - self._hot)
+            self._want.clear()
+            if not todo:
+                return False
+            for t in todo:
+                # 写屏障：本时刻之前进写队列的冷标的行全部提交后，才能以「读到空页」判定追平
+                self._warming[t] = {"cursor": 0, "barrier": self.store.submit(lambda c: None), "pending": [], "t0": time.monotonic()}
+        t, w = next(iter(self._warming.items()))
+        day = self._day or datetime.now(ET).date().isoformat()
+        try:
+            last, rows = self._page(day, t, w["cursor"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("按需预热 %s 读取失败: %s", t, e)
+            last, rows = None, []
+        if last is not None:
+            w["cursor"] = last
+            self._process([r for _, r in rows], persist=False)
+            return True
+        if not w["barrier"].done():
+            with contextlib.suppress(Exception):
+                w["barrier"].result(timeout=0.05)       # 写线程一个合批窗口（~20 ms），短等而不是空转
+            if not w["barrier"].done():
+                return True
+        del self._warming[t]
+        self._hot.add(t)
+        if w["pending"]:
+            self._process(w["pending"], persist=True)
+        self._publish({t})
+        log.info("按需预热 %s 完成（%.1f s）", t, time.monotonic() - w["t0"])
+        return bool(self._warming or self._want)
+
     def _loop(self, replay_today: bool) -> None:
         if replay_today and self.store is not None:
             try:
@@ -478,8 +648,9 @@ class OrderflowService:
         dirty = True
         snap_dirty = False
         while True:
+            busy = self._warm_step()
             try:
-                item = self._q.get(timeout=max(0.0, next_pub - time.monotonic()))
+                item = self._q.get(timeout=0.0 if busy else max(0.0, next_pub - time.monotonic()))
             except queue.Empty:
                 item = None
             if item is _STOP:

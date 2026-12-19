@@ -11,6 +11,7 @@ import sys
 import contextlib
 import json
 import logging
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -30,7 +31,7 @@ from app.storage.klines import KlineStore, overlay_live_bar
 from app.feed.health import LeaderLease
 from app.ops.loop_monitor import GcKeeper, LoopMonitor
 from app.services.chain_service import ChainService
-from app.services.orderflow_service import OrderflowService
+from app.services.orderflow_service import OrderflowService, run_sweep_migration
 from app.services.spx_bars import IndexBarBuilder
 from app.services.spx_gap_fill import SpxGapFiller
 from app.sources.nightwatch_stream import NightwatchStreams
@@ -94,6 +95,23 @@ WS_INLINE_ITEMS = 20  # 批次更大时编码放线程
 async def _ws_send(sock: WebSocket, msg: dict, n: int) -> None:
     dump = lambda: json.dumps(msg, separators=(",", ":"), ensure_ascii=False)  # noqa: E731
     await sock.send_text(dump() if n <= WS_INLINE_ITEMS else await asyncio.to_thread(dump))
+
+
+class _BootClock:
+    """启动分段计时：每段 >= 0.3 s 记一条，结束时汇总（排查「重启 22 秒」卡在 lifespan 哪一步）。"""
+
+    def __init__(self):
+        self.t0 = self.t = time.monotonic()
+        self.parts: list[tuple[str, float]] = []
+
+    def mark(self, name: str) -> None:
+        now = time.monotonic()
+        self.parts.append((name, now - self.t))
+        self.t = now
+
+    def done(self) -> None:
+        slow = ", ".join(f"{n} {d:.1f}s" for n, d in self.parts if d >= 0.3) or "无"
+        logging.getLogger("app.boot").info("lifespan 启动用时 %.1f s（>=0.3 s 的段：%s）", time.monotonic() - self.t0, slow)
 
 
 def _build_watchdog(s: Settings, *, moomoo, streams, backfill, gapfill, providers) -> FeedWatchdog:
@@ -168,13 +186,17 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
     async def lifespan(app: FastAPI):
         check_data_root(s)
         loop = asyncio.get_running_loop()
+        boot = _BootClock()
         # XNYS 日历首次构造约 1.5 s（pandas），放线程预热；之后 is_trading_day 走 lru_cache，不卡事件循环
         from app.engine.clock import _calendar
         await asyncio.to_thread(_calendar)
+        boot.mark("calendar")
         kw = dict(checkpoint_interval_s=s.SQLITE_CHECKPOINT_INTERVAL_S, batch_max=s.SQLITE_WRITE_BATCH_MAX,
                   batch_window_ms=s.SQLITE_WRITE_BATCH_WINDOW_MS)
         main_db = await asyncio.to_thread(SqliteStore(s.sqlite_path, **kw).start)
+        boot.mark("main_db")
         kdb = await asyncio.to_thread(SqliteStore(s.chart_prices_path, **kw).start)
+        boot.mark("kline_db")
         klines = KlineStore(kdb, s.lake_dir)
         await asyncio.wrap_future(klines.ensure_schema())
         hub = Hub()
@@ -195,10 +217,13 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
                                 snapshot_dir=s.data_root / "cache" / "orderflow",
                                 spill_dir=s.data_root / "cache" / "flow_spill")  # 引擎快照：重启只补增量
         await asyncio.wrap_future(flow.ensure_schema())
+        boot.mark("flow_schema")
         backfill = KlineBackfill(s, hub, klines, providers, **(backfill_kwargs or {}))  # 当前券商补齐 K 线（0 units）
         await asyncio.wrap_future(backfill.ensure_schema())
         providers.listeners.append(backfill.kick)
+        boot.mark("backfill_schema")
         terminal = await asyncio.to_thread(TerminalStore, s.data_root)
+        boot.mark("terminal")
         spx = IndexBarBuilder(hub, klines)
         ndx = IndexBarBuilder(hub, klines, "NDX") if s.NDX_ENABLED else None
         gapfill = SpxGapFiller(s, hub, klines, providers=providers)  # 本地 → 免费补齐
@@ -257,6 +282,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         dealer = DealerGexService(s, hub, nw, **(dealer_kwargs or {}))
         analytics = AnalyticsService(s, hub, klines, flow, chain, main_db, dealer=dealer, **(analytics_kwargs or {}))
         await asyncio.wrap_future(analytics.ensure_schema())
+        boot.mark("analytics_schema")
         chain.listeners.append(analytics.on_chain)
         vendor_heatmap = VendorHeatmap(s, hub, nw)
         analytics.vendor_heatmap = vendor_heatmap
@@ -296,6 +322,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         premarket = PremarketService(s, moomoo, klines)
         router = SourceRouter({"moomoo": moomoo.state, "nightwatch": nw.state,
                                "nightwatch_flow": streams.flow_state, "nightwatch_index": streams.index_state})
+        boot.mark("services")
         flow_panel = FlowPanelService(s, hub, main_db, replay, flow, flow_universe)  # 规格 2.3 三层面板（0 units）
         flow.sink = flow_panel  # 必须在 flow.start 之前接上
         flow_panel.start(after=tape.warmed, backfill=start_sources)
@@ -305,14 +332,18 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         session = SessionHealth(s.data_root / "cache" / "session_health", flow=flow, main_db=main_db, kdb=kdb, moomoo=moomoo,
                                 streams=streams, loop=lag, watchdog=watchdog, gc_keeper=GcKeeper())
         tasks = [asyncio.create_task(lag.run(), name="loop-lag")]
-        flow.start(replay_today=replay_flow, core=s.WARM_TICKERS)
+        boot.mark("panel+health")
+        flow.replay_listeners += [tape, uoa]       # 启动回放旁路：同一次 json.loads 喂逐笔簿 / 异动扫描
+        flow.start(replay_today=replay_flow, core=s.WARM_TICKERS, lazy=start_sources)  # 非核心标的按需加载
         if start_sources:
             tasks.append(asyncio.create_task(moomoo.run(), name="moomoo"))
             tasks.append(asyncio.create_task(chain.run(), name="chain"))
             tasks.append(asyncio.create_task(providers.run(), name="provider-poll"))
             tasks.append(asyncio.create_task(gapfill.run(), name="spx-gap-fill"))
             tasks.append(asyncio.create_task(backfill.run(), name="kline-backfill"))
+            boot.mark("sources")
             await nw.restore()
+            boot.mark("nw_restore")
             if s.HEATMAP_ENABLED:
                 tasks.append(asyncio.create_task(vendor_heatmap.run(), name='vendor-heatmap'))
             tasks.append(asyncio.create_task(dealer.run(), name="dealer-gex"))
@@ -325,6 +356,10 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             vol.start(after=tape.warmed)
             tasks.append(asyncio.create_task(watchdog.run(), name="feed-watchdog"))
             tasks.append(asyncio.create_task(session.run(), name="session-health"))
+            threading.Thread(target=run_sweep_migration, args=(main_db, lambda: in_session(datetime.now(ET))),
+                             name="flow-sweep-migrate", daemon=True).start()
+        boot.mark("start_tasks")
+        boot.done()
         if analytics_loop:
             tasks.append(asyncio.create_task(_analytics_loop(
                 analytics, s, lambda: _save_terminal(s, terminal, dealer, chain, analytics)), name="analytics"))
@@ -373,7 +408,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
                 await step(type(svc).__name__, svc.stop)
             await asyncio.gather(
                 tstep("providers", providers.stop), tstep("vol", vol.stop), tstep("flow_panel", flow_panel.stop),
-                tstep("uoa", uoa.stop), tstep("time_sales", time_sales.stop), tstep("heatmap", heatmap.stop),
+                tstep("uoa", uoa.stop), tstep("tape", tape.stop), tstep("time_sales", time_sales.stop), tstep("heatmap", heatmap.stop),
                 tstep("structure", structure.stop), tstep("exposures", expo.stop), step("moomoo", moomoo.stop))
             await step("spx", spx.close)
             if ndx is not None:

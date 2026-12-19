@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import itertools
 import logging
 import queue
@@ -121,7 +122,7 @@ class MicroService:
                 spot, src = fallback
                 return spot if 0.0 <= ts - src <= self.CHAIN_SPOT_MAX_AGE_S else None
             wall = ts + datetime.fromtimestamp(ts, ET).utcoffset().total_seconds()
-            i = int(np.searchsorted(times, wall, side="right")) - 1
+            i = bisect.bisect_right(times, wall) - 1
             return float(bars[i]["close"]) if i >= 0 else None      # 首根 K 线之前没有现货：不拿前收 / 现价顶替
         return at
 

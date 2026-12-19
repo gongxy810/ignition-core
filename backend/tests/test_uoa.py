@@ -260,7 +260,7 @@ async def test_service_replay_live_push_and_cache(settings):
                 "ticker TEXT NOT NULL, occurred_at TEXT NOT NULL, payload TEXT NOT NULL)")
 
     def put(rows, day):
-        con.executemany("INSERT OR REPLACE INTO flow_live VALUES(?,?,?,?,?)",
+        con.executemany("INSERT OR REPLACE INTO flow_live(aggregate_id,session_date,ticker,occurred_at,payload) VALUES(?,?,?,?,?)",
                         [(r["aggregate_id"], day, r["ticker"], r["occurred_at"], json.dumps(r)) for r in rows])
         con.commit()
     put([_row(1, now), _row(2, now, sweep=True, fills=4, ms=5), _row(3, now, fills=3, ms=9), _row(4, now, size=1)], today)

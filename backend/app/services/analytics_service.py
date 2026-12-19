@@ -34,6 +34,7 @@ from app.engine.clock import _calendar, is_trading_day, tau_years
 from app.engine.exposures import exposures, preprocess, q_hat, taus
 from app.engine.vanna_local import local_vex_1vol_usd
 from app.engine.sweep_proxy import sweep_proxy_fills
+from app.services.orderflow_service import sweep_ready_from
 from app.engine.surface import compute_surface, interp_params, sigma_at, sigma_atm
 from app.timeutil import ET
 
@@ -654,11 +655,14 @@ class AnalyticsService:
         mono = _time.monotonic()
         if st["result"] is not None and mono - st["at"] < self.PROXY_EVERY_S:
             return dict(st["result"], signals=[], signal=None)
+        # has_sweep 列迁移完成（且覆盖该日）→ 走部分索引 ix_flow_live_sweep；否则退回旧的 LIKE（结果相同，只是慢）
+        ready = sweep_ready_from(self.store)
+        cond = "has_sweep=1" if ready is not None and day >= ready else "payload LIKE '%\"has_sweep\": true%'"
         try:
             while True:
                 rows = self.store.query(
-                    "SELECT rowid, payload FROM flow_live WHERE session_date=? AND ticker=? AND rowid>? "
-                    "AND payload LIKE '%\"has_sweep\": true%' ORDER BY rowid LIMIT 5000", (day, t, st["rowid"]))
+                    f"SELECT rowid, payload FROM flow_live WHERE session_date=? AND ticker=? AND {cond} AND rowid>? "
+                    "ORDER BY rowid LIMIT 5000", (day, t, st["rowid"]))
                 if not rows:
                     break
                 st["rowid"] = rows[-1][0]
