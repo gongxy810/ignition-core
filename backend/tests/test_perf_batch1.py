@@ -174,7 +174,7 @@ def test_lazy_rows_during_warm_are_queued_not_lost(tmp_path):
     assert a._warming["QQQ"]["pending"]
     while a._warm_step():
         pass
-    assert a.is_hot("QQQ") and "QQQ-9000" in a.engine.flows["QQQ"].contrib
+    assert a.is_hot("QQQ") and not a._warming and a.rows_processed == 2501      # 排队行在追平后处理（非交易日不计入 contrib，故按处理计数）
     db.submit(lambda c: None).result(5)
     assert db.query("SELECT COUNT(*) AS n FROM flow_live WHERE aggregate_id='QQQ-9000'")[0]["n"] == 1   # 也已入库
     db.close()
@@ -329,3 +329,56 @@ def test_spot_lookup_uses_bisect_and_stays_causal():
     from app.services import micro_service
     assert "bisect.bisect_right(times, wall)" in inspect.getsource(micro_service.MicroService._spot_at_fn)
     assert of.SWEEP_LIKE == '%"has_sweep": true%'
+
+
+# ---------------- 回放日首次构建：核心先建、日期一定即放行下游、非核心后台 / 按需 ----------------
+def _replay_svc(settings, built):
+    from app.services.replay_service import ReplayService
+    rp = ReplayService(settings, None, None, now_fn=lambda: datetime(2026, 12, 19, 12, 0, tzinfo=ET))
+    rp._candidates = lambda: ["2026-12-18"]
+    rp._load_cache = lambda t: None
+    rp._compute = lambda t: (built.append(t), {"ticker": t, "day": rp.day})[1]
+    rp.bg_gap_s = 0.0
+    return rp
+
+
+def test_replay_builds_core_first_then_background_with_priority(settings):
+    built: list[str] = []
+    rp = _replay_svc(settings, built)
+    rp._load_day()
+    assert rp.status == "ready" and rp.day == "2026-12-18"
+    assert built == ["SPX", "SPY", "QQQ"] and rp.pending == ["NVDA"]     # 非核心不阻塞就绪
+    assert rp.get("NVDA") is None and "NVDA" in rp._want                 # 被请求：插队
+    rp._bg_step()
+    assert built[-1] == "NVDA" and rp.get("NVDA")["ticker"] == "NVDA" and not rp.pending
+
+
+def test_downstream_released_once_replay_day_known(settings, tmp_path):
+    path = tmp_path / "f.db"
+    _insert(path, [])
+    db = SqliteStore(path).start()
+    rp = _Replay(db)
+    rp.day, rp.status, rp.active = "2026-12-10", "loading", lambda: True    # 日期已定、标的还在算
+    tape = TapeService(settings, rp, None)
+    tape.warm(["SPY"])
+    assert tape.warmed.wait(5)                                             # 不再等满 15 分钟
+    u = UoaService(settings, Hub(), db, rp, ["SPY"])
+    assert u._target() == ("2026-12-10", True)
+    db.close()
+
+
+def test_uoa_replay_day_core_first_then_background(settings, tmp_path):
+    now = datetime(2026, 12, 10, 11, 0, tzinfo=ET)
+    path = tmp_path / "f.db"
+    from tests.test_uoa import _row as urow
+    _uoa_insert(path, [urow(i, now, tick=t) for i, t in enumerate(["SPY", "NVDA", "SPY"])], "2026-12-10")
+    db = SqliteStore(path).start()
+    u = UoaService(settings, Hub(), db, _Replay(db), ["SPY", "NVDA"])
+    u.now_fn = lambda: datetime(2026, 12, 12, 11, 0, tzinfo=ET)
+    u._load("2026-12-10", True)
+    assert u.ready == {"SPY"} and u._rp_todo == ["NVDA"]
+    assert u.view("NVDA")["loading"] and "NVDA" in u._rp_want               # 请求即插队
+    u._bg_step()
+    assert u.ready == {"SPY", "NVDA"} and not u._rp_todo
+    assert (settings.data_root / "cache" / "uoa" / "2026-12-10" / "NVDA.json").is_file()   # 写缓存
+    db.close()

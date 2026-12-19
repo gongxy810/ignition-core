@@ -468,7 +468,9 @@ class TapeService:
             if after is not None:
                 after.wait(900)  # 冷启动核心回放可达数分钟； 先让 HIRO 核心回放跑完（两路同时解析会互抢 GIL，谁都慢）
             end = time.monotonic() + 900
-            while getattr(self.replay, "status", "") == "loading" and time.monotonic() < end:
+            # 只等回放「日期」确定（回放服务先定日期、再建核心标的；不必等全部标的算完）
+            while getattr(self.replay, "day", None) is None and getattr(self.replay, "status", "") == "loading" \
+                    and time.monotonic() < end:
                 time.sleep(0.25)  # 回放日还没定下来就预热 = 什么都没预热（首次打开面板才现场加载）
             today = self.now_fn().astimezone(ET).date().isoformat()
             days = [(today, False)]

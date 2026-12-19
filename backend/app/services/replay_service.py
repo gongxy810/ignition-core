@@ -91,6 +91,10 @@ class ReplayService:
         self.live_day: str | None = None
         self._dirty: set[tuple[str, str]] = set()
         self._wake = threading.Event()
+        # 核心标的先建、其余后台低优先级（被请求的插队）：回放日一确定下游就放行，不等全部标的算完
+        self.pending: list[str] = []
+        self._want: set[str] = set()
+        self.bg_gap_s = 0.5
 
     # ------------------------------------------------------------ 对外
     def active(self) -> bool:
@@ -114,6 +118,9 @@ class ReplayService:
         """回放生效时返回回放结果；当日已收到实盘时，只有「同一天」的回放仍可作缺项兜底（接口层实时优先）。"""
         with self._lock:
             d = self.data.get(ticker)
+        if d is None and ticker in self.pending:   # 非核心还在后台队列：插队，下一个就建
+            self._want.add(ticker)
+            self._wake.set()
         if self.active() or (d and d.get("day") == self.live_day):
             return d
         return None
@@ -139,14 +146,37 @@ class ReplayService:
     def _run(self) -> None:
         self._load_day()
         while True:  # 跨日自动换回放日（进程跨夜运行：盘后 16:00 起换成当日，次日盘前继续展示它）
-            self._wake.wait(self.ROLL_CHECK_S)
-            self._wake.clear()
+            if not self.pending:
+                self._wake.wait(self.ROLL_CHECK_S)
+                self._wake.clear()
             try:
+                self._bg_step()
                 self._refresh_dirty()
                 if self.active() and pick_replay_day(self._candidates(), self.now_fn()) != self.day:
                     self._load_day()
             except Exception as e:  # noqa: BLE001
                 log.warning("回放换日检查失败: %s", e)
+
+    def _bg_step(self) -> None:
+        """后台低优先级建一个非核心标的（有缓存直接读）；被请求的先建。每个之间让出一段时间。"""
+        if not self.pending or not self.day:
+            return
+        want = [t for t in self.pending if t in self._want]
+        t = (want or self.pending)[0]
+        self.pending.remove(t)
+        self._want.discard(t)
+        day = self.day
+        try:
+            d = self._load_cache(t) or self._compute(t)
+            if day == self.day:
+                with self._lock:
+                    self.data = {**self.data, t: d}
+        except Exception as e:  # noqa: BLE001
+            log.warning("回放 %s %s 失败: %s", t, day, e)
+        if not self.pending:
+            log.info("回放后台补建完成：%s（%d 个标的）", day, len(self.data))
+        elif not self._want:
+            self._wake.wait(self.bg_gap_s)
 
     def on_bars_filled(self, t: str, day: str) -> None:
         """K 线补齐通知（O(1)）：回放日的 K 线变完整 → 后台重算该标的的信号（期权流复用缓存）。"""
@@ -174,7 +204,10 @@ class ReplayService:
                 return
             prev_day, self.day = self.day, day
             fresh: dict[str, dict] = {}
-            for t in self.s.warm_order(self.s.TICKERS):  # 核心标的先就绪
+            order = self.s.warm_order(self.s.TICKERS)
+            core = [t for t in order if t in self.s.WARM_TICKERS] or order
+            self.pending, self._want = [t for t in order if t not in core], set()
+            for t in core:  # 只同步建核心标的；其余进后台队列（_bg_step），被请求时插队
                 try:
                     fresh[t] = self._load_cache(t) or self._compute(t)
                     if not prev_day:  # 首次加载没有旧数据可保留：算好一个就显示一个
@@ -188,7 +221,7 @@ class ReplayService:
             with self._lock:
                 self.data = fresh
             self.status = "ready"
-            log.info("回放就绪：%s（%s）", day, ",".join(sorted(fresh)))
+            log.info("回放就绪：%s（核心 %s；后台待建 %d 个）", day, ",".join(sorted(fresh)), len(self.pending))
         except Exception as e:  # noqa: BLE001
             if not self.data:
                 self.status = "error"

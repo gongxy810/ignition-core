@@ -82,6 +82,8 @@ class UoaService:
         self.ready: set[str] = set()
         self.stats = {"pushed_batches": 0, "pushed_cards": 0, "retracted": 0, "errors": 0, "last_error": None, "max_tick_ms": 0.0,
                       "load_s": None, "snap_loaded": [], "fed": [], "snap_saved_at": None}
+        self._rp_todo: list[str] = []
+        self._rp_want: set[str] = set()
         self._pre: dict[tuple, dict] = {}   # 订单流启动回放旁路预先喂好的状态：(day, t) → {st, cursor, done}
         self._snap_at = time.monotonic()
 
@@ -107,6 +109,8 @@ class UoaService:
                 tgt = self._target()
                 if tgt and tgt != (self.day, self.is_rp):
                     self._load(*tgt)
+                elif self.is_rp and self._rp_todo:
+                    self._bg_step()
                 if self.day and not self.is_rp:
                     t0 = time.perf_counter()
                     self.tick(step3=time.monotonic() >= next3)
@@ -128,9 +132,9 @@ class UoaService:
     def _target(self) -> tuple[str, bool] | None:
         if not self.replay.active():
             return self.now_fn().astimezone(ET).date().isoformat(), False
-        if getattr(self.replay, "status", "") == "loading":
+        if not self.replay.day:   # 回放日一确定就开始（不等回放服务把全部标的算完）
             return None
-        return (self.replay.day, True) if self.replay.day else None
+        return self.replay.day, True
 
     # ---------------- Δ（与 FEED 同一口径：链 Δ 优先，其次 BSM） ----------------
     def _spot(self, t: str, ts_ns: int) -> float | None:
@@ -301,35 +305,62 @@ class UoaService:
                     pre["done"].wait(900)
                     self._cursor = max(self._cursor, pre["cursor"])
         final = is_rp and datetime.combine(date.fromisoformat(day), dtime(16, 20), ET) <= self.now_fn()
-        for t in self.s.warm_order(self.tickers):
-            if self._stop.is_set():
+        order = self.s.warm_order(self.tickers)
+        if is_rp:       # 回放日：核心标的同步建，其余进后台队列（_loop 每轮建一个，被请求的插队）
+            core = [t for t in order if t in self.s.WARM_TICKERS] or order
+            self._rp_todo, self._rp_want = [t for t in order if t not in core], set()
+            order = core
+        else:
+            self._rp_todo, self._rp_want = [], set()
+        for t in order:
+            if not self._load_one(day, is_rp, t, final):
                 return
-            sig = self._rows_sig(day, t) if final else None
-            if sig and (c := self._read_cache(day, t, sig)) is not None:
-                self._set(t, c["cards"], c["counts"])
-                continue
-            st, lo = self._adopt(day, is_rp, t)
-            self._st[t] = st
-            for i, row in enumerate(self._rows(day, t, self._cursor, is_rp, lo), 1):
-                st.ingest(row)
-                if i % CHUNK == 0:
-                    st.eng.step(st.max_ns - 1_000 * MS)  # 回放按 1 s 水位，乱序余量更大
-                    st.eng.step3(st.max_ns - 1_000 * MS)
-                if i % YIELD_EVERY == 0:
-                    time.sleep(0.001)  # 让出 GIL
-                    if self._stop.is_set():
-                        return
-            if is_rp:
-                st.eng.flush()
-            else:
-                st.eng.step(st.max_ns - self.late_ns)
-            self._set(t, list(st.eng.cards.values()), dict(st.eng.counts))
-            if sig and st.rows:
-                self._write_cache(day, t, {"sig": sig, "cards": list(st.eng.cards.values()), "counts": dict(st.eng.counts)})
-            if is_rp:
-                self._st.pop(t, None)  # 回放日不会再有新行，释放状态
         self.stats["load_s"] = round(time.monotonic() - t0, 1)
-        log.info("异动扫描就绪 %s：%d 张卡片（%.1f s）", day, sum(len(v) for v in self._view.values()), self.stats["load_s"])
+        log.info("异动扫描就绪 %s：%d 张卡片（%.1f s%s）", day, sum(len(v) for v in self._view.values()), self.stats["load_s"],
+                 f"；后台待建 {len(self._rp_todo)} 个" if self._rp_todo else "")
+
+    def _bg_step(self) -> None:
+        """回放日非核心标的：每轮建一个（被 view 请求的先建），写结果缓存。"""
+        if not self._rp_todo or not self.is_rp or not self.day:
+            return
+        want = [t for t in self._rp_todo if t in self._rp_want]
+        t = (want or self._rp_todo)[0]
+        self._rp_todo.remove(t)
+        self._rp_want.discard(t)
+        final = datetime.combine(date.fromisoformat(self.day), dtime(16, 20), ET) <= self.now_fn()
+        self._load_one(self.day, True, t, final)
+        if not self._rp_todo:
+            log.info("异动扫描回放后台补建完成 %s", self.day)
+
+    def _load_one(self, day: str, is_rp: bool, t: str, final: bool) -> bool:
+        """装载一个标的；被 stop 打断返回 False。"""
+        if self._stop.is_set():
+            return False
+        sig = self._rows_sig(day, t) if final else None
+        if sig and (c := self._read_cache(day, t, sig)) is not None:
+            self._set(t, c["cards"], c["counts"])
+            return True
+        st, lo = self._adopt(day, is_rp, t)
+        self._st[t] = st
+        for i, row in enumerate(self._rows(day, t, self._cursor, is_rp, lo), 1):
+            st.ingest(row)
+            if i % CHUNK == 0:
+                st.eng.step(st.max_ns - 1_000 * MS)  # 回放按 1 s 水位，乱序余量更大
+                st.eng.step3(st.max_ns - 1_000 * MS)
+            if i % YIELD_EVERY == 0:
+                time.sleep(0.001)  # 让出 GIL
+                if self._stop.is_set():
+                    return False
+        if is_rp:
+            st.eng.flush()
+        else:
+            st.eng.step(st.max_ns - self.late_ns)
+        self._set(t, list(st.eng.cards.values()), dict(st.eng.counts))
+        if sig and st.rows:
+            self._write_cache(day, t, {"sig": sig, "cards": list(st.eng.cards.values()), "counts": dict(st.eng.counts)})
+        if is_rp:
+            self._st.pop(t, None)  # 回放日不会再有新行，释放状态
+        return True
 
     def _rows(self, day: str, t: str, cursor: int, is_rp: bool, lo: int = 0):
         n = 0
@@ -416,6 +447,8 @@ class UoaService:
 
     # ---------------- 查询 ----------------
     def view(self, ticker: str = "", types: list[str] | None = None, limit: int = 300, min_usd: float = 0.0) -> dict:
+        if ticker and ticker in self._rp_todo:      # 回放日非核心：插队
+            self._rp_want.add(ticker)
         with self._lock:
             cards = [c for t, v in self._view.items() if not ticker or t == ticker for c in v.values()]
             counts: dict[str, int] = {}

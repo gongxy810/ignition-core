@@ -455,7 +455,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             "flow_panel": a.flow_panel.health(),
             "vol_surface": a.vol.health(),
             "rnd": a.vol.rnd.health(),
-            "replay": {"day": a.replay.day, "status": a.replay.status, "active": a.replay.active()},
+            "replay": {"day": a.replay.day, "status": a.replay.status, "active": a.replay.active(), "pending": list(a.replay.pending)},
             "spx_gap_fill": {**a.gapfill.state, "gaps_seen": a.spx.gaps_seen},
         }
 
