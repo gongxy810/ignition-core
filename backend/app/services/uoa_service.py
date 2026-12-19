@@ -21,6 +21,7 @@ from app.engine import uoa
 from app.engine.orderflow import print_from_nightwatch
 from app.engine.tape import _delta, side_step
 from app.engine.uoa import CAPS, MS, NOTES, UoaEngine, trade_from_row, upstream_strategy_card
+from app.services.dealer_gex_service import in_session
 from app.timeutil import ET, wall
 
 log = logging.getLogger(__name__)
@@ -223,7 +224,9 @@ class UoaService:
 
     # ---------------- 订单流启动回放旁路 ----------------
     def replay_begin(self, day: str, t: str) -> int | None:
-        if day != self.now_fn().astimezone(ET).date().isoformat() or t not in self.tickers:
+        """只在盘中预喂当日实盘状态：盘后 / 盘前异动扫描看的是回放日（另有结果缓存），预喂的状态不会被采用、白占内存。"""
+        now = self.now_fn()
+        if day != now.astimezone(ET).date().isoformat() or t not in self.tickers or not in_session(now):
             return None
         if (self.day == day and t in self._st) or (day, t) in self._pre:
             return None
@@ -290,6 +293,8 @@ class UoaService:
             self._cursor = int(self.db.query("SELECT MAX(rowid) AS m FROM flow_live")[0]["m"] or 0)
         except Exception:  # noqa: BLE001
             self._cursor = 0
+        if is_rp:       # 回放日不用实盘预喂：释放
+            self._pre = {k: v for k, v in self._pre.items() if k[0] != day}
         if not is_rp:   # 旁路预喂的状态可能已读到更新的行：游标取最大，避免实盘 tick 重复计入
             for (d, _t), pre in list(self._pre.items()):
                 if d == day:

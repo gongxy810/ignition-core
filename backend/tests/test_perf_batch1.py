@@ -291,7 +291,20 @@ def test_uoa_state_snapshot_then_increment_equals_full(settings, tmp_path):
     db.close()
 
 
-def test_uoa_prefed_by_flow_replay_equals_own_load(settings, tmp_path):
+def test_uoa_prefeed_skipped_outside_session(settings, tmp_path, monkeypatch):
+    import app.services.uoa_service as us
+    monkeypatch.setattr(us, "in_session", lambda now: False)
+    path = tmp_path / "f.db"
+    _uoa_insert(path, [], DAY)
+    db = SqliteStore(path).start()
+    u = _uoa(settings, db)
+    assert u.replay_begin(datetime.now(ET).date().isoformat(), "SPY") is None and not u._pre   # 盘后：异动看回放日，不预喂
+    db.close()
+
+
+def test_uoa_prefed_by_flow_replay_equals_own_load(settings, tmp_path, monkeypatch):
+    import app.services.uoa_service as us
+    monkeypatch.setattr(us, "in_session", lambda now: True)
     now = datetime.now(ET).replace(hour=11, minute=0, second=0, microsecond=0)
     today = now.date().isoformat()
     path = tmp_path / "f.db"
