@@ -111,6 +111,16 @@ class PremarketService:
             return ""
         return tvconfig.build(self.latest["items"], self.latest["date"], symbol)
 
+    def report_md(self) -> tuple[str, str] | None:
+        """最近一次结果的 Markdown 报告：(文件名, 内容)；没有 → None。"""
+        if not self.latest:
+            return None
+        p = self.root / "reports" / f"gex-{self.latest['date']}.md"
+        try:
+            return p.name, p.read_text(encoding="utf-8")
+        except OSError:
+            return None
+
     # ---------- 运行 ----------
     def _bars(self, sym: str, day: str):
         return self.klines.bars(sym, day) if self.klines is not None else []

@@ -767,6 +767,16 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             raise HTTPException(404, "还没有盘前扫描结果")
         return Response(text, media_type="text/plain; charset=utf-8")
 
+    @app.get("/api/premarket/report")
+    async def premarket_report(download: bool = False):
+        """最近一次盘前扫描的完整 Markdown 报告（只读文件）。download=1 → 作为附件下载。"""
+        r = await asyncio.to_thread(st().premarket.report_md)
+        if r is None:
+            raise HTTPException(404, "还没有盘前报告")
+        name, text = r
+        headers = {"Content-Disposition": f'attachment; filename="{name}"'} if download else {}
+        return Response(text, media_type="text/markdown; charset=utf-8", headers=headers)
+
     @app.get("/api/vol-cone")
     async def vol_cone(ticker: str):
         return await _offload(st().analytics.cone_view, _ticker(ticker))

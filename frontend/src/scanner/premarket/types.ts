@@ -12,6 +12,8 @@ export interface PmCard {
   radar: { rocket: RadarHit | null; drop: RadarHit | null };
   bias: { bull: number; range: number; bear: number };
   up_trig: number | null; down_trig: number | null; risk_on: number | null; risk_off: number | null;
+  /** 现价上方 / 下方最近行权价网格位（多空触发） */
+  grid_up?: number | null; grid_dn?: number | null;
 }
 export interface PmLeg {
   kind: string; label: string; side: 'CALL' | 'PUT';

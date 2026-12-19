@@ -334,7 +334,11 @@ async def test_premarket_api(settings):
         async with await asyncio.to_thread(httpx.AsyncClient, base_url=f"http://127.0.0.1:{port}", timeout=30) as c:
             assert (await c.get("/api/premarket/latest")).json()["result"] is None
             assert (await c.get("/api/premarket/tv-config")).status_code == 404
+            assert (await c.get("/api/premarket/report")).status_code == 404
+            persist(res, app.state.premarket.root)
             app.state.premarket.latest = res
+            rp = await c.get("/api/premarket/report", params={"download": "1"})
+            assert rp.status_code == 200 and rp.text.startswith("# 盘前 GEX 结构") and "attachment" in rp.headers["content-disposition"]
             d = (await c.get("/api/premarket/latest")).json()
             assert len(d["result"]["items"]) == 35
             t = await c.get("/api/premarket/tv-config", params={"symbol": "SPY"})

@@ -64,6 +64,7 @@ export const api = {
     if (!r.ok) throw new ApiError(r.status, `tv-config → HTTP ${r.status}`);
     return r.text();
   },
+  premarketReportUrl: (download = false) => `${BASE}/api/premarket/report${download ? '?download=1' : ''}`,
   premarketRun: async () => {
     const r = await fetch(`${BASE}/api/premarket/run`, { method: 'POST' });
     if (!r.ok) throw new ApiError(r.status, `premarket/run → HTTP ${r.status}`);

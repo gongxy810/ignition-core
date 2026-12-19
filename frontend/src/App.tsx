@@ -162,7 +162,7 @@ export const App: React.FC = () => {
         </div>)}
       {view === 'uoa' && <UoaView />}
       {view === 'ambush' && <AmbushPage onSymbol={onSymbol} focus={pmFocus} onFocusDone={clearFocus} />}
-      {view === 'desk' && <PremarketDesk onOpen={(s) => { setPmFocus(s); setView('ambush'); }} />}
+      {view === 'desk' && <PremarketDesk onAmbush={(s) => { setPmFocus(s); setView('ambush'); }} onChart={onSymbol} />}
     </div>
   );
 };

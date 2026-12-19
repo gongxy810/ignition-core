@@ -20,7 +20,7 @@ const item = (symbol: string, p: Partial<PmItem> = {}, card: Partial<NonNullable
   card: {
     direction: 'LONG', is_range_dominant: false, entry: 101, sl: 99.6, tp1: 102, tp2: 103, rr_t1: 0.71, rr_t2: 1.43, grade: 'B',
     trigger_text: '突破 101 回踩企稳买多', narrow_magnet: false, radar: { rocket: null, drop: null },
-    bias: { bull: 38, range: 31, bear: 31 }, up_trig: 101, down_trig: 99.6, risk_on: 101, risk_off: 99.6, ...card,
+    bias: { bull: 38, range: 31, bear: 31 }, up_trig: 101, down_trig: 99.6, risk_on: 101, risk_off: 99.6, grid_up: 101, grid_dn: 99, ...card,
   },
   opportunities: [
     { kind: 'pullback_call', label: '回踩 Call', side: 'CALL', entry: 99.6, sl: 98.6, tp1: 101, tp2: 105, rr_t1: 1.4, rr_t2: 5.4, trigger: '回踩 99.6 守住买 Call', visible: true },
@@ -109,22 +109,39 @@ describe('premarket views', () => {
     const sym = host.querySelector('[data-testid="pm-QQQ"] .ab-sym') as HTMLButtonElement;
     act(() => sym.click());
     const drawer = host.querySelector('[data-testid="pm-drawer"]')!;
-    expect(drawer.textContent).toContain('6 类机会');
+    expect(drawer.textContent).toContain('6 类交易机会');
     expect(drawer.textContent).toContain('PW 倒挂，隐藏');
-    const copy = [...drawer.querySelectorAll('button')].find((b) => b.textContent?.includes('复制 TV 配置'))!;
+    const copy = [...drawer.querySelectorAll('button')].find((b) => b.textContent?.includes('复制单标的 TV 配置'))!;
     await act(async () => { copy.click(); });
     await flush();
     expect(api.premarketTv).toHaveBeenCalledWith('QQQ');
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith('META | SPY');
   });
 
-  it('desk shows KPIs and opens a symbol', async () => {
-    const onOpen = vi.fn();
-    act(() => root.render(<PremarketDesk onOpen={onOpen} />));
+  it('desk renders 4 modules with readable levels and opens the drawer', async () => {
+    const onAmbush = vi.fn();
+    act(() => root.render(<PremarketDesk onAmbush={onAmbush} onChart={() => {}} />));
     await flush();
-    expect(host.querySelectorAll('.pm-kpi')).toHaveLength(4);
-    expect(host.querySelectorAll('.pm-cell')).toHaveLength(4);
-    act(() => (host.querySelector('[data-testid="pm-cell-QQQ"]') as HTMLButtonElement).click());
-    expect(onOpen).toHaveBeenCalledWith('QQQ');
+    const meta = host.querySelector('[data-testid="pmd-meta"]')!.textContent!;
+    expect(meta).toContain('交易日 2026-12-18');
+    expect(meta).toContain('成功 3/4');
+    expect(meta).toContain('条件偏向均值');
+    expect(host.querySelector('[data-testid="pmd-market"]')!.textContent).toContain('接受 101');
+    expect(host.querySelector('[data-testid="pmd-radar"]')!.textContent).toContain('突破上墙挤压');
+    expect(host.querySelector('[data-testid="pmd-top9"]')!.textContent).toContain('接受 101 → 103');
+    expect(host.querySelector('[data-testid="pmd-vol"]')!.textContent).toContain('SPY (2.2%)');
+    const cell = host.querySelector('[data-testid="pm-cell-QQQ"]')!;
+    expect(cell.textContent).toContain('上墙 105');
+    expect(cell.textContent).toContain('下墙 95');
+    expect(cell.textContent).toContain('↑ 101 → 102');
+    expect(host.querySelectorAll('.pmd-card')).toHaveLength(4);
+    const rocket = [...host.querySelectorAll('[data-testid="pmd-grid"] button')].find((b) => b.textContent?.startsWith('🚀 飞升'))!;
+    act(() => (rocket as HTMLButtonElement).click());
+    expect(host.querySelectorAll('.pmd-card')).toHaveLength(1);
+    act(() => (cell as HTMLButtonElement).click());
+    const drawer = host.querySelector('[data-testid="pm-drawer"]')!;
+    expect(drawer.textContent).toContain('核心参数');
+    act(() => ([...drawer.querySelectorAll('button')].find((b) => b.textContent?.includes('去埋伏标尺'))! as HTMLButtonElement).click());
+    expect(onAmbush).toHaveBeenCalledWith('QQQ');
   });
 });
