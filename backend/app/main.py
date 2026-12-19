@@ -269,6 +269,9 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         chain.listeners.append(micro.on_chain)
         structure = StructureService(s, expo, klines, chain, providers=providers, moomoo=moomoo)  # 规格 1.2 结构点位（0 units）
         chain.listeners.append(structure.on_chain)
+        micro.smile_fn = vol.surface_view            # 3.txt §2.3：个股 call_rich 取同标的同期限微笑
+        micro.wing_days_fn = vol.wing_tod_days       # §2.5：有效双翼 TOD 天数门控
+        vol.levels_fn = structure.expiry_levels      # §2.1：指定 expiry 微笑联结同期限 PW/ZG/CW
         heatmap = HeatmapService(s, hub, expo, klines, surface=lambda t: analytics.surface.get(t),
                                  busy=lambda: replay.status == "loading")  # 规格 1.3 时空热力图（0 units）
         analytics.structure, analytics.expo, analytics.heatmap = structure, expo, heatmap
@@ -661,9 +664,10 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             raise HTTPException(400, '回放需指定交易日 YYYY-MM-DD 和美东时间 09:30–16:00') from exc
 
     @app.get("/api/vol/surface")
-    async def vol_surface_view(ticker: str, day: str = "", at: str = ""):
-        """规格 3.1：各到期日隐含远期 / q_HTB / R² / 去美式化盘口 IV / eSSVI 参数 / 无套利核验 + 期限结构；实时走 WS 主题 volsurf:{T}。"""
-        return await _offload(st().vol.surface_view, _ticker(ticker), _vol_at(day, at))
+    async def vol_surface_view(ticker: str, day: str = "", at: str = "", expiry: str = ""):
+        """规格 3.1：各到期日隐含远期 / q_HTB / R² / 去美式化盘口 IV / eSSVI 参数 / 无套利核验 + 期限结构；实时走 WS 主题 volsurf:{T}。
+        expiry=YYYY-MM-DD：只返回该期限微笑，并附同一 expiry 的 PW / ZG / CW（levels）。"""
+        return await _offload(st().vol.surface_view, _ticker(ticker), _vol_at(day, at), expiry or None)
 
     @app.get("/api/vol/rnd")
     async def vol_rnd(ticker: str, expiry: str = "", dte: int | None = Query(None, ge=0),

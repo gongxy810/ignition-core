@@ -99,7 +99,8 @@ async def test_on_chain_feeds_engine_and_micro_view_reports_source_guard():
 def test_call_split_uses_local_atm_iv_history():
     ts = NOW.timestamp()
     s = svc()
-    gens = [{"spot": 100.0}, {"spot": 101.0}]
+    s.smile_fn = lambda t: {"status": "ok", "slices": [{"expiry": "2026-12-18", "dte": 3, "skew": {"rr25": 0.02}}]}   # call_rich
+    gens = [{"ts": ts - 600, "spot": 100.0}, {"ts": ts, "spot": 101.0}]
     rows = [{"right": "C", "side": "at_ask", "premium_usd": 1e5}]
     # 无 ATM IV 历史 → 降级并标记
     r0 = s._call_split(rows, gens, "AAPL", ts)
@@ -120,12 +121,14 @@ def test_hgreeks_view_reports_baseline_and_low_freq():
     frame = {"spot": 700.0, "r": 0.04, "q": 0.012, "inputs": {"clean": chain}, "scopes": {}}
     s = svc(frame=frame)
     out = s.hgreeks_view("SPY")
-    assert out["baseline"]["baseline_mode"] is None and out["baseline"]["status"] == "unavailable"   # FakeStore 无 signal_iv
+    # 未接入双翼 TOD 计数 → 强制冷启动、关闭 Quad C/D（不再用只含 ATM 的 signal_iv 计天数）
+    assert out["baseline"]["baseline_mode"] == "cold_start_1d" and out["baseline"]["status"] == "unavailable"
+    assert out["baseline"]["quad_cd_enabled"] is False
     assert out["low_freq_sampling"] is False
-    s.store = type("S", (), {"query": lambda self, sql, p=(): [(2,)]})()
+    s.wing_days_fn = lambda t, d: 2
     b = s.hgreeks_view("SPY")["baseline"]
     assert b["baseline_mode"] == "cold_start_1d" and b["provisional_badge"] is True and b["quad_cd_enabled"] is False
-    s.store = type("S", (), {"query": lambda self, sql, p=(): [(9,)]})()
+    s.wing_days_fn = lambda t, d: 9
     assert s.hgreeks_view("SPY")["baseline"]["baseline_mode"] == "tod_ready"
 
 

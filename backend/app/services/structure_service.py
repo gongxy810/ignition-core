@@ -139,6 +139,27 @@ class StructureService:
         return sl.kappa_regression([x for x in h if x[0] in last], default=self.s.STRUCTURE_KAPPA_DEFAULT,
                                    min_days=self.s.STRUCTURE_RETURN_DAYS)
 
+    # ---------------- 指定到期日 ----------------
+    def expiry_levels(self, t: str, expiry) -> dict:
+        """3.txt §2.1：指定 expiry 的 PW / ZG / CW——按该日期过滤最新清洗链，street_oi 带符号持仓（与 hgreeks 同口径），
+        严禁混入全期限墙体。返回中带 expiry，供曲面微笑联结核对。"""
+        from app.engine import hgreeks as H
+        from app.engine.clock import annual_minutes, tau_years
+        exp = date.fromisoformat(str(expiry)[:10]) if expiry else None
+        f = self.expo.latest_frame(t) if self.expo else None
+        chain = ((f or {}).get("inputs") or {}).get("clean")
+        base = {"expiry": exp.isoformat() if exp else None, "put_wall": None, "call_wall": None, "zero_gamma": None}
+        if exp is None or chain is None or not len(chain):
+            return {**base, "status": "unavailable", "detail": "无最新清洗链"}
+        if exp not in set(chain.expiry):
+            return {**base, "status": "unavailable", "detail": "该到期日不在最新链中"}
+        now = (self.now_fn or (lambda: datetime.now(ET)))()
+        spot = float(f["spot"])
+        tau = tau_years(exp, now, annual_minutes(t))
+        lv = H.slice_levels(H.rows_from_chain(chain, exp), spot, tau, float(f.get("r") or 0.0), float(f.get("q") or 0.0))
+        lv.pop("strike_profile", None)
+        return {**base, **lv, "expiry": exp.isoformat(), "spot": spot, "scope": "single_expiry"}
+
     # ---------------- 单标的 ----------------
     def tick(self, t: str) -> bool:
         """有新敞口帧才重算。返回是否算了一次。"""

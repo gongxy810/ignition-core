@@ -39,6 +39,7 @@ SNAP_LIMIT, SNAP_WINDOW = 30, 30.0
 QUOTE_TTL = 120.0
 WATCH_S = 60.0
 FRESH_S = 900.0                      # 曲面超过这么久没更新就不再产出微观因子
+WING_MIN_BUCKETS = 6                 # [工程口径] 一个交易日至少 6 个半小时段两翼因子齐全，才算有效双翼 TOD 样本日
 DAILY_TIMEOUT = 3.0
 BASE_NOTES = [
     "Tilt / Flex / Shear / Richness 为工程近似：原文未公开 SkewBot 的确切公式",
@@ -107,6 +108,7 @@ class VolSurfaceService:
         self.rnd = RndService(self)
         self.fallback = OptionQuoteFallback(self)
         self._remote_daily = {}
+        self.levels_fn = None   # (ticker, expiry) -> 同期限 PW/ZG/CW，由 main 注入 structure.expiry_levels
         self._ths: list[threading.Thread] = []
         self.stats = {"calibrations": 0, "last_ms": None, "quote_rounds": 0, "errors": 0, "last_error": None, "backfilled_days": 0}
 
@@ -338,6 +340,11 @@ class VolSurfaceService:
         for t, (ch, spot, at, src) in frames.items():
             # 休市时 OpenD 可能仍返回陈旧或清空的快照；不覆盖回放，也不向实时主题广播。
             if not self.in_session(t, at):
+                continue
+            # 3.txt §2.2：距收盘 < 5 分钟 → 冻结在最后有效 snapshot_at（价格、Spot、tau、输出时刻同一帧），不再重算
+            old = self._cur.get(t)
+            if (vs.today_left(at.astimezone(ET), self.session(t)) < vs.FREEZE_MIN and old is not None
+                    and old["view"].get("status") == "ok" and old["at"].astimezone(ET).date() == at.astimezone(ET).date()):
                 continue
             try:
                 cur = self._calibrate(t, ch, spot, at, src, True)
@@ -594,16 +601,52 @@ class VolSurfaceService:
             return {**sparse, **info, 'status': 'unavailable', 'detail': '截至所选时刻，没有足够的同日盘口或成交 IV 样本'}, data
         return {**frame, **info, 'pending_surface': bool(data.get('pending_surface'))}, data
 
-    def surface_view(self, t: str, at=None) -> dict:
+    def surface_view(self, t: str, at=None, expiry: str | None = None) -> dict:
         if at is not None:
-            return self._at(t, at)[0]
+            v = self._at(t, at)[0]
+            return self._lock_expiry(t, v, expiry, live=False) if expiry else v
         if t not in self.tickers:
             return {"ticker": t, "status": "no_source", "detail": "该标的没有可用的期权链"}
         self._seen[t] = time.monotonic()
         cur = self._cur.get(t)
         if cur is None:
             return {"ticker": t, "status": "warming", "detail": "等待期权链快照"}
-        return {**cur["view"], "live": cur["live"] and self.in_session(t, self.now_fn()) and time.monotonic() - cur["mono"] <= FRESH_S}
+        now = self.now_fn()
+        frozen = not self.in_session(t, now) or vs.today_left(now.astimezone(ET), self.session(t)) < vs.FREEZE_MIN
+        v = {**cur["view"], "live": cur["live"] and self.in_session(t, now) and time.monotonic() - cur["mono"] <= FRESH_S,
+             "frozen": frozen, "frozen_at": cur["view"].get("at") if frozen else None}
+        return self._lock_expiry(t, v, expiry, live=True) if expiry else v
+
+    def _lock_expiry(self, t: str, view: dict, expiry: str, *, live: bool) -> dict:
+        """指定到期日：只返回该 expiry 的微笑切片，并附同一 expiry 的 PW/ZG/CW（绝不混入全期限墙体）。"""
+        exp = str(expiry)[:10]
+        sl = [x for x in view.get("slices") or [] if x.get("expiry") == exp]
+        sk = [x for x in view.get("skipped") or [] if x.get("expiry") == exp]
+        levels = {"expiry": exp, "status": "unavailable", "put_wall": None, "call_wall": None, "zero_gamma": None}
+        if not live:
+            levels["detail"] = "回放时刻没有同期限持仓快照"
+        elif self.levels_fn is not None:
+            try:
+                got = self.levels_fn(t, exp) or {}
+            except Exception as e:  # noqa: BLE001
+                got = {"status": "error", "detail": f"{type(e).__name__}: {e}"}
+            if got.get("expiry") == exp:
+                levels = {**levels, **got}
+            else:
+                levels["detail"] = "结构点位到期日与微笑不一致，已丢弃"
+        return {**view, "slices": sl, "skipped": sk, "expiry": exp, "levels": levels,
+                "status": view.get("status") if sl or sk or view.get("status") != "ok" else "unavailable"}
+
+    def wing_tod_days(self, t: str, before: str) -> int:
+        """有效双翼 TOD 历史天数：front 期限 tilt_call 与 tilt_put 同时有值的半小时段 ≥ WING_MIN_BUCKETS 的交易日（早于 before）。"""
+        n = 0
+        for (day, tk), hist in list(self._hist.items()):
+            if tk != t or day >= before:
+                continue
+            front = (hist or {}).get("front") or {}
+            ok = sum(1 for f in front.values() if f.get("tilt_call") is not None and f.get("tilt_put") is not None)
+            n += ok >= WING_MIN_BUCKETS
+        return n
 
     def cone_view(self, t: str, event: vs.Event | None = None, hist_move: float | None = None, at=None) -> dict:
         if at is not None:
@@ -674,8 +717,14 @@ class VolSurfaceService:
     def _micro_response(self, t, d, season):
         hist = sorted(k[0] for k in list(self._hist) if k[1] == t and k[0] < d["day"])
         sea = {ten: {k: vs.seasonality([self._hist[(x, t)].get(ten, {}) for x in hist], k, season) for k in vs.FACTORS} for ten in ("front", "30d")}
+        from app.engine.call_split import baseline_mode
+        try:
+            wd = self.wing_tod_days(t, d["day"])
+        except Exception:  # noqa: BLE001 — 读不到同样保持关闭
+            wd = 0
+        base = baseline_mode(wd)               # < 5 天：cold_start_1d，quad_cd_enabled=False（双翼 Quad C/D 不输出）
         return _js({**d, "ticker": t, "status": "ok", "season": sea, "season_days": len(hist[-season:]),
-                    "season_window": season, "notes": BASE_NOTES})
+                    "season_window": season, "notes": BASE_NOTES, "baseline": base, "quad_cd_enabled": base["quad_cd_enabled"]})
 
     def health(self) -> dict:
         now = time.monotonic()

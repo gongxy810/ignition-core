@@ -20,7 +20,7 @@ from datetime import date, datetime
 import numpy as np
 
 from app.engine import hgreeks as H
-from app.engine.call_split import baseline_mode, classify_call_rich
+from app.engine.call_split import COLD_START_DAYS, baseline_mode, classify_call_rich
 from app.engine.clock import annual_minutes, is_trading_day, last_session_day, tau_years
 from app.engine.exposures import METRICS
 from app.engine.liq_flex import (LiqFlexEngine, chain_size_backed, evaluate_microstructure_resonance, frame_from_chain,
@@ -39,6 +39,7 @@ LOOKBACK_5M_S = 300.0           # 三因子实际变动的回看窗口
 LOOKBACK_TOL_S = (240.0, 420.0)  # 可接受的历史样本年龄区间（秒）
 OBS_KEEP_S = 30 * 60
 WALL_CONVENTION = "street_oi"   # 墙体 profile 与情景推演同一持仓约定
+CALL_RICH_RR25_MIN = 0.0        # [工程口径] 同期限微笑 RR25 = IV25C − IV25P > 0 → Call 偏贵（call_rich）
 
 
 def _atm_iv_of(rows, spot):
@@ -66,7 +67,9 @@ class MicroService:
         self._lock = threading.Lock()
         self.errors: dict[str, str] = {}
         self._obs: dict[tuple[str, date], deque] = {}   # (ticker, expiry) -> deque[(ts, spot, atm_iv)]
-        self.iv_hist_fn = None   # t -> [{ts, atm_0dte, atm_ref}]，由 main 注入 analytics._iv_hist（只读）
+        self.iv_hist_fn = None
+        self.smile_fn = None       # t -> vol.surface_view(t)（同期限微笑，用于 call_rich 判定），由 main 注入
+        self.wing_days_fn = None   # (t, today) -> 有效双翼 TOD 历史天数，由 main 注入 vol.wing_tod_days   # t -> [{ts, atm_0dte, atm_ref}]，由 main 注入 analytics._iv_hist（只读）
 
     # ---------------- Liq / Flex ----------------
     async def on_chain(self, ticker, chain, spot, lv, now) -> None:
@@ -204,7 +207,8 @@ class MicroService:
         if t not in INDEX_TICKERS:
             rows = [{"right": e["right"], "side": f"at_{e['side']}", "premium_usd": e["premium"]}
                     for g in gens for e in g["events"] if e["side"]]
-            out["call_split"] = self._call_split(rows, gens, t, book.t0 + book.done * 10.0)
+            ts1 = book.t0 + book.done * 10.0
+            out["call_split"] = self._call_split(rows, gens, t, ts1, live=today, flex_fn=(lambda: micro(ts1, "up")) if eng is not None else None)
         return out
 
     def _live_gex(self, t: str) -> tuple[float, list[float]] | None:
@@ -226,13 +230,60 @@ class MicroService:
             hist = list(self.iv_hist_fn(t)) if self.iv_hist_fn else []
         except Exception:  # noqa: BLE001
             return None
-        pts = sorted(((p["ts"], p.get("atm_0dte") or p.get("atm_ref")) for p in hist if t0 <= p["ts"] <= t1), key=lambda x: x[0])
-        pts = [(a, b) for a, b in pts if b and b > 0]
-        if len(pts) < 2 or pts[-1][0] - pts[0][0] < 60:
-            return None
-        return float(pts[-1][1] - pts[0][1])
+        win = [p for p in hist if t0 <= p["ts"] <= t1]
+        # 禁止跨 tenor 求差：整窗只用同一口径（0DTE 足够则只用 0DTE，否则只用同一 atm_ref_label 的参考 IV）
+        for key in ("atm_0dte", "atm_ref"):
+            pts = sorted((p["ts"], p.get(key), p.get("atm_ref_label") if key == "atm_ref" else None) for p in win
+                         if p.get(key) and p[key] > 0)
+            if key == "atm_ref" and pts:
+                lab = pts[-1][2]
+                pts = [x for x in pts if x[2] == lab]
+            if len(pts) >= 2 and pts[-1][0] - pts[0][0] >= 60:
+                return float(pts[-1][1] - pts[0][1])
+        return None
 
-    def _call_split(self, rows, gens, t, ts1) -> dict:
+    def _call_rich_state(self, t: str, live: bool) -> dict:
+        """同标的、同期限（最近到期）微笑的 Call 偏贵判定；缺微笑证据 → call_rich=None（分裂器不可用）。"""
+        if not live:
+            return {"call_rich": None, "reason": "replay_no_smile"}
+        try:
+            view = self.smile_fn(t) if self.smile_fn else None
+        except Exception:  # noqa: BLE001
+            view = None
+        if not view or view.get("status") != "ok":
+            return {"call_rich": None, "reason": "no_smile"}
+        sls = [x for x in view.get("slices") or [] if x.get("status", "ok") == "ok"
+               and isinstance((x.get("skew") or {}).get("rr25"), (int, float)) and np.isfinite((x.get("skew") or {})["rr25"])]
+        if not sls:
+            return {"call_rich": None, "reason": "no_rr25"}
+        sl = min(sls, key=lambda x: (x.get("dte", 1e9), x.get("expiry", "")))
+        rr = float(sl["skew"]["rr25"])
+        return {"call_rich": rr > CALL_RICH_RR25_MIN, "expiry": sl["expiry"], "rr25": rr, "source": "vol_surface_smile"}
+
+    def _wall_break_inputs(self, t: str, expiry) -> dict:
+        """同期限 Call Wall、现价与 Call Wall 处 Volume > OI（破墙流）。缺链 → 各项 None/False。"""
+        f = self.expo.latest_frame(t) if self.expo else None
+        chain = ((f or {}).get("inputs") or {}).get("clean")
+        if not f or chain is None or not len(chain) or expiry is None:
+            return {"spot": None, "call_wall": None, "volume_gt_oi_wall_flow": False}
+        now = self.now_fn()
+        exp = self._pick_expiry(chain, now, expiry)
+        if exp is None:
+            return {"spot": None, "call_wall": None, "volume_gt_oi_wall_flow": False, "detail": "微笑期限不在最新链中"}
+        spot = float(f["spot"])
+        tau = tau_years(exp, now, annual_minutes(t))
+        r, q = float(f.get("r") or 0.0), float(f.get("q") or 0.0)
+        rows = self._slice_rows(chain, exp)
+        lv = H.slice_levels(rows, spot, tau, r, q, WALL_CONVENTION)
+        cw = lv.get("call_wall")
+        vflow = False
+        if cw is not None:
+            c = next((x for x in rows if x["right"] == "C" and x["strike"] == cw), None)
+            vflow = bool(c and np.isfinite(c["volume"]) and np.isfinite(c["oi"]) and c["oi"] > 0 and c["volume"] > c["oi"])
+        return {"spot": spot, "call_wall": cw, "volume_gt_oi_wall_flow": vflow, "expiry": exp.isoformat()}
+
+    def _call_split(self, rows, gens, t, ts1, *, live: bool = True, flex_fn=None) -> dict:
+        """3.txt §2.3：仅在同期限微笑判定 call_rich 后分裂；价/波变化取同一窗口 [ts1−12m, ts1]、同一 tenor。"""
         buy = tot = 0.0
         for r in rows:
             if r.get("right") == "C" and r.get("side") in ("at_ask", "at_bid"):
@@ -240,20 +291,45 @@ class MicroService:
                 tot += p
                 buy += p if r["side"] == "at_ask" else 0.0
         share = buy / tot if tot > 0 else None
-        d_spot = (gens[-1]["spot"] - gens[0]["spot"]) if len(gens) >= 2 else None
-        d_iv = self._atm_iv_change(t, ts1 - PULSE_LOOKBACK_S, ts1)
-        out = classify_call_rich(call_active_buy_share=share, d_spot=d_spot, d_atm_iv=d_iv, call_rich=True)
+        t0 = ts1 - PULSE_LOOKBACK_S
+        win = [g for g in gens if t0 <= g.get("ts", ts1) <= ts1]
+        d_spot = (win[-1]["spot"] - win[0]["spot"]) if len(win) >= 2 else None
+        d_iv = self._atm_iv_change(t, t0, ts1)
+        rich = self._call_rich_state(t, live)
+        wb = self._wall_break_inputs(t, rich.get("expiry")) if rich["call_rich"] else {"spot": None, "call_wall": None,
+                                                                                       "volume_gt_oi_wall_flow": False}
+        try:
+            flex = bool(flex_fn()["flex_crowded"]) if flex_fn else False
+        except Exception:  # noqa: BLE001
+            flex = False
+        inputs = {"call_active_buy_share": share, "d_spot": d_spot, "d_atm_iv": d_iv, "spot": wb["spot"], "call_wall": wb["call_wall"],
+                  "volume_gt_oi_wall_flow": wb["volume_gt_oi_wall_flow"], "call_flex_elevated": flex}
+        if rich["call_rich"] is None:
+            out = {"state": None, "status": "unavailable", "missing": ["call_rich"]}
+        else:
+            out = classify_call_rich(call_active_buy_share=share, volume_gt_oi_wall_flow=wb["volume_gt_oi_wall_flow"],
+                                     d_spot=d_spot, d_atm_iv=d_iv, spot=wb["spot"], call_wall=wb["call_wall"],
+                                     call_flex_elevated=flex, call_rich=rich["call_rich"])
+            if not rich["call_rich"]:
+                out.update(status="not_call_rich")
+        out["call_rich"] = rich
         out["iv_unavailable"] = d_iv is None   # 仅在标的确无 ATM IV 历史时降级，spot_iv_up 不伪造
-        out["inputs"] = {"call_active_buy_share": share, "d_spot": d_spot, "d_atm_iv": d_iv}
+        out["inputs"] = inputs
         return out
 
     def baseline_info(self, t: str, today: str) -> dict:
-        """本地 IV 历史天数（signal_iv 不含今天的不同交易日数）→ 基线模式；读不到 → 诚实标 unavailable，不锁死象限展示。"""
+        """有效双翼 TOD 历史天数（曲面微观序列中两翼因子齐全的交易日，不含今天）→ 基线模式。
+        signal_iv 只存 ATM，不能证明两翼可用，不再用它计数。读不到 / 未接入 → 强制 cold_start_1d、关闭 Quad C/D。"""
         try:
-            n = int(self.store.query("SELECT COUNT(DISTINCT day) FROM signal_iv WHERE ticker=? AND day<?", (t, today))[0][0])
+            n = int(self.wing_days_fn(t, today)) if self.wing_days_fn else None
         except Exception:  # noqa: BLE001
-            return {"baseline_mode": None, "status": "unavailable", "provisional_badge": False}
-        return {**baseline_mode(n), "status": "ok"}
+            n = None
+        if n is None:
+            return {**baseline_mode(0), "days": None, "status": "unavailable", "detail": "无法确认有效双翼 TOD 历史，保持冷启动"}
+        out = {**baseline_mode(n), "status": "ok", "days_basis": "wing_tod"}
+        if n < COLD_START_DAYS:
+            out.update(baseline_mode="cold_start_1d", quad_cd_enabled=False)
+        return out
 
     def wall_inputs(self, t: str) -> dict:
         """/api/vol/rnd 复用：最新曝光帧的单执行价 GEX 轮廓（与 hgreeks 同源）。"""
@@ -280,30 +356,12 @@ class MicroService:
     @staticmethod
     def _slice_rows(chain, exp) -> list[dict]:
         """单到期日 rows，按 (right, strike) 去重归并（严格递增，杜绝重复行权价除零）。"""
-        rows = []
-        for i in range(len(chain)):
-            if chain.expiry[i] != exp:
-                continue
-            b, a_ = float(chain.bid[i]), float(chain.ask[i])
-            rows.append({"right": "C" if chain.is_call[i] else "P", "strike": float(chain.strike[i]), "iv": float(chain.iv[i]),
-                         "bid": b, "ask": a_, "mid": (a_ + b) / 2 if np.isfinite(a_ + b) else None, "oi": float(chain.oi[i]),
-                         "volume": float(chain.volume[i])})
-        return H.dedupe_rows(rows)
+        return H.rows_from_chain(chain, exp)
 
     @staticmethod
     def _slice_profile(rows, spot, tau, r, q, convention=WALL_CONVENTION) -> list[dict]:
         """同一到期日切片、同一持仓约定的单执行价 GEX（USD/1%），供 RND 分墙。"""
-        sel = H._select(rows, spot, tau)
-        if not sel:
-            return []
-        K, iv = H._arr(sel, "strike"), H._arr(sel, "iv")
-        call = np.array([x["right"] == "C" for x in sel])
-        g = H.bsm_greeks(spot, K, iv, tau, call, r, q)["gamma"]
-        usd = H._book(sel, convention) * H.M * g * spot * spot * 0.01
-        by_k: dict[float, float] = {}
-        for k, v in zip(K, usd):
-            by_k[float(k)] = by_k.get(float(k), 0.0) + float(v)
-        return [{"strike": k, "gex": by_k[k]} for k in sorted(by_k)]
+        return H.strike_gex_profile(rows, spot, tau, r, q, convention)
 
     def _record_obs(self, t, chain, spot, now) -> None:
         if chain is None or not spot or not len(chain):

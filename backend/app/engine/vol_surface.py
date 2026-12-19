@@ -26,6 +26,9 @@ from app.timeutil import ET
 OPEN_T = time(9, 30)
 F_ON = 0.40
 TAIL_MIN = 60.0             # 规格 3.1 Step 1：M_RTH,rem < 60 锁定 / 切换
+FREEZE_MIN = 5.0            # 3.txt §2.2：休市或 mins_left < 5 → 冻结在最后有效 snapshot_at
+XQ_IV_ABS_TOL = 0.03        # [工程口径] 交叉报价回退：供应商 IV 与邻点插值的绝对偏差上限（3 vol pt）
+XQ_IV_REL_TOL = 0.15        # [工程口径] 及相对偏差上限
 PAIR_LN_MAX, PAIR_DECAY, PAIR_EPS, MIN_PAIRS = 0.08, 10.0, 0.01, 3
 REL_SPREAD_MAX = 0.80
 MIN_POINTS = 5              # [工程口径] 少于 5 个虚值点不校准
@@ -342,6 +345,75 @@ class Ctx:
     q_ema: dict = field(default_factory=dict)   # 到期日 → q_HTB 历史 EMA
 
 
+def vendor_iv_filter(ks, ivs, cand, F: float, tau: float) -> np.ndarray:
+    """交叉报价回退的供应商 IV 准入（3.txt §2.2）：只裁决候选点（cand=True），已验证点作为参照。
+    1) 尺度：有限且 IV_LO < iv < IV_HI；
+    2) 邻点离群：与左右邻点（按行权价线性插值）偏差 > max(3 vol pt, 15%) → 剔除（逐次剔最严重者）；端点候选需贴近唯一邻点；
+    3) 蝶式：按 B76 重定价成 Call（未贴现），候选点处须满足凸性与单调递减，违规剔除（逐次剔最严重者）。
+    返回与候选等长的接纳掩码（非候选位恒 False）。"""
+    ks, ivs, cand = np.asarray(ks, float), np.asarray(ivs, float), np.asarray(cand, bool)
+    order = np.argsort(ks, kind="stable")
+    k, v, c = ks[order], ivs[order], cand[order]
+    keep = np.isfinite(k) & np.isfinite(v) & (v > IV_LO) & (v < IV_HI)
+    tol = lambda x: max(XQ_IV_ABS_TOL, XQ_IV_REL_TOL * abs(x))  # noqa: E731
+
+    def worst_outlier():
+        idx = np.flatnonzero(keep)
+        worst, wi = 0.0, None
+        for pos, i in enumerate(idx):
+            if not c[i]:
+                continue
+            if 0 < pos < len(idx) - 1:
+                a, b = idx[pos - 1], idx[pos + 1]
+                w = (k[i] - k[a]) / (k[b] - k[a]) if k[b] > k[a] else 0.5
+                ref = (1 - w) * v[a] + w * v[b]
+            elif len(idx) > 1:
+                ref = v[idx[1]] if pos == 0 else v[idx[-2]]
+            else:
+                ref = None
+            if ref is None:
+                dev = math.inf
+            else:
+                dev = abs(v[i] - ref) - tol(ref)
+            if dev > 0 and dev > worst:
+                worst, wi = dev, i
+        return wi
+
+    while (i := worst_outlier()) is not None:
+        keep[i] = False
+
+    def worst_fly():
+        idx = np.flatnonzero(keep)
+        if len(idx) < 3 or not (F > 0 and tau > 0):
+            return None
+        kk, vv = k[idx], v[idx]
+        sd = vv * math.sqrt(tau)
+        d1 = (np.log(F / kk) + 0.5 * sd * sd) / sd
+        call = F * ndtr(d1) - kk * ndtr(d1 - sd)
+        worst, wi = 0.0, None
+        eps = 1e-9 * F
+        for pos in range(len(idx)):
+            i = idx[pos]
+            if not c[i]:
+                continue
+            ex = 0.0
+            if pos > 0 and call[pos] > call[pos - 1] + eps:                     # 单调递减
+                ex = max(ex, call[pos] - call[pos - 1])
+            if 0 < pos < len(idx) - 1:
+                w = (kk[pos] - kk[pos - 1]) / (kk[pos + 1] - kk[pos - 1])
+                interp = (1 - w) * call[pos - 1] + w * call[pos + 1]
+                ex = max(ex, call[pos] - interp - eps)                          # 凸性
+            if ex > worst:
+                worst, wi = ex, i
+        return wi
+
+    while (i := worst_fly()) is not None:
+        keep[i] = False
+    out = np.zeros(len(ks), bool)
+    out[order] = keep & c
+    return out
+
+
 def build_slice(chain: Chain, expiry: date, S: float, now: datetime, ctx: Ctx) -> dict:
     m = np.array([e == expiry for e in chain.expiry], bool)
     today = now.astimezone(ET).date()
@@ -392,6 +464,25 @@ def build_slice(chain: Chain, expiry: date, S: float, now: datetime, ctx: Ctx) -
         # 买 / 卖价 IV：沿用中间价解出的提前行权溢价，再按欧式反解（展示用）
         sb[ix] = iv_european(bid[ix] - eep[ix], F, K[ix], tau, call[ix], r)
         sa[ix] = iv_european(ask[ix] - eep[ix], F, K[ix], tau, call[ix], r)
+    # 交叉报价（bid > ask）：不反解畸变 IV，回退到经邻点离群 + 蝶式筛查的供应商 implied_vol_pct
+    src_x = np.zeros(len(K), bool)
+    with np.errstate(invalid="ignore"):
+        crossed = np.isfinite(bid) & np.isfinite(ask) & (bid > ask)
+    dropped["crossed"] = int(crossed.sum())
+    if crossed.any():
+        viv = np.asarray(chain.iv[m], float)
+        otm = call == (K >= F)
+        cand = crossed & otm & ~np.isfinite(sig) & np.isfinite(viv)
+        ref = otm & np.isfinite(sig)
+        use = cand | ref
+        if cand.any():
+            sel = np.flatnonzero(use)
+            acc = vendor_iv_filter(K[sel], np.where(cand, viv, sig)[sel], cand[sel], F, tau)
+            ok_i = sel[acc]
+            sig[ok_i] = viv[ok_i]
+            src_x[ok_i] = True
+            out["crossed_fallback"] = {"candidates": int(cand.sum()), "accepted": int(len(ok_i)),
+                                       "rejected": int(cand.sum() - len(ok_i)), "source": "vendor_implied_vol_pct"}
     fin = np.isfinite(sig)
     has = lambda ix_: (ix_ >= 0) & fin[ix_]  # noqa: E731
     hc, hp = has(ic), has(ip)
@@ -405,9 +496,9 @@ def build_slice(chain: Chain, expiry: date, S: float, now: datetime, ctx: Ctx) -
         if j == i_atm and hc[j] and hp[j]:
             pts.append((k, 0.5 * (sig[ic[j]] + sig[ip[j]]), "avg"))
         elif k < F and hp[j]:
-            pts.append((k, sig[ip[j]], "put"))
+            pts.append((k, sig[ip[j]], "put_vendor_xq" if src_x[ip[j]] else "put"))
         elif k >= F and hc[j]:
-            pts.append((k, sig[ic[j]], "call"))
+            pts.append((k, sig[ic[j]], "call_vendor_xq" if src_x[ic[j]] else "call"))
     nn = lambda a, i: None if i < 0 or not np.isfinite(a[i]) else round(float(a[i]), 5)  # noqa: E731
     quotes = [{"strike": float(strikes[j]), "cb": nn(sb, ic[j]), "ca": nn(sa, ic[j]), "pb": nn(sb, ip[j]), "pa": nn(sa, ip[j])} for j in live]
     out.update(F=F, quotes=quotes, eep={(float(K[i]), bool(call[i])): float(eep[i]) for i in ix if eep[i] > 1e-6},

@@ -116,6 +116,47 @@ def _select(rows, spot, tau):
     return [r_ for r_, k in zip(rows, ok) if k]
 
 
+def rows_from_chain(chain, exp) -> list[dict]:
+    """Chain（engine.exposures.Chain）→ 单到期日 rows，按 (right, strike) 去重归并。"""
+    rows = []
+    for i in range(len(chain)):
+        if chain.expiry[i] != exp:
+            continue
+        b, a_ = float(chain.bid[i]), float(chain.ask[i])
+        rows.append({"right": "C" if chain.is_call[i] else "P", "strike": float(chain.strike[i]), "iv": float(chain.iv[i]),
+                     "bid": b, "ask": a_, "mid": (a_ + b) / 2 if np.isfinite(a_ + b) else None, "oi": float(chain.oi[i]),
+                     "volume": float(chain.volume[i])})
+    return dedupe_rows(rows)
+
+
+def strike_gex_profile(rows, spot, tau, r=0.0, q=0.0, convention: str = "street_oi") -> list[dict]:
+    """同一切片、同一持仓约定的单执行价 GEX（USD/1%）。"""
+    sel = _select(rows, spot, tau)
+    if not sel:
+        return []
+    K, iv = _arr(sel, "strike"), _arr(sel, "iv")
+    call = np.array([x["right"] == "C" for x in sel])
+    g = bsm_greeks(spot, K, iv, tau, call, r, q)["gamma"]
+    usd = _book(sel, convention) * M * g * spot * spot * 0.01
+    by_k: dict[float, float] = {}
+    for k, v in zip(K, usd):
+        by_k[float(k)] = by_k.get(float(k), 0.0) + float(v)
+    return [{"strike": k, "gex": by_k[k]} for k in sorted(by_k)]
+
+
+def slice_levels(rows, spot, tau, r=0.0, q=0.0, convention: str = "street_oi", span: float = 0.08, steps: int = 81) -> dict:
+    """单到期日 PW / ZG / CW：墙来自同切片单执行价 GEX（上墙须正 GEX）；zero_gamma 为同切片全链重估的可靠 Flip。"""
+    prof = strike_gex_profile(rows, spot, tau, r, q, convention)
+    if not prof:
+        return {"status": "unavailable", "put_wall": None, "call_wall": None, "zero_gamma": None, "convention": convention}
+    sep = separate_walls(prof, spot)
+    sel = _select(rows, spot, tau)
+    grid = np.linspace(spot * (1 - span), spot * (1 + span), steps)
+    zg = _first_flip(grid, _gex_curve(sel, grid, tau, 0.0, r, q, convention), spot)
+    return {"status": "ok", "put_wall": sep["put_wall"], "call_wall": sep["call_wall"], "zero_gamma": zg,
+            "zero_gamma_method": "dynamic_flip_same_slice", "convention": convention, "strike_profile": prof}
+
+
 def _book(rows, convention: str):
     call = np.array([r["right"] == "C" for r in rows])
     oi = np.nan_to_num(_arr(rows, "oi"))
