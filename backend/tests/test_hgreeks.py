@@ -55,10 +55,24 @@ def test_mid_butterfly_violation_detected_and_filtered_from_rnd():
     assert rnd["p10"] < rnd["p25"] < rnd["p75"] < rnd["p90"] and abs(rnd["mode"] - 6000) < 80
 
 
+def test_local_rnd_discounts_forward_and_leaves_out_of_grid_tails_empty():
+    spot, tau, rate = 6000.0, 0.002, 0.05
+    rows = make_rows(spot=spot, tau=tau, skew=0.0)
+    for row in rows:
+        row["mid"] = float(bsm_price(spot, row["strike"], tau, row["iv"], row["right"] == "C", r=rate))
+        row["bid"], row["ask"] = row["mid"] - 0.05, row["mid"] + 0.05
+    out = H.local_rnd(rows, spot, tau, r=rate, put_wall=5800.0, call_wall=6200.0)
+    assert out["status"] == "ok"
+    assert out["F"] == pytest.approx(spot * math.exp(rate * tau), abs=1e-9, rel=0)
+    assert out["p_below_pw"] is None and out["p_above_cw"] is None
+
+
 def test_wall_collapse_guard_separates_walls_from_strike_profile():
     prof = [{"strike": 5900.0, "gex": -3e8}, {"strike": 5950.0, "gex": 1e8}, {"strike": 6000.0, "gex": 5e7},
             {"strike": 6050.0, "gex": 4e8}, {"strike": 6100.0, "gex": 1e8}]
     spot = 6000.0
+    assert H.walls_collapsed(spot, 6007.0, 5993.0)
+    assert H.walls_collapsed(spot, float("nan"), 6100.0)
     assert H.walls_collapsed(spot, 6010.0, 6010.0)              # PW = CW 重合
     assert H.walls_collapsed(spot, 6100.0, 5900.0)              # 颠倒
     assert not H.walls_collapsed(spot, 5900.0, 6100.0)
@@ -78,7 +92,8 @@ def test_negative_gamma_down_scenario_has_acceleration_note():
     assert out["safety"] == "OBSERVATION_ONLY" and out["status"] == "ok"
     dn = [s for s in out["scenarios"] if s["move_pct"] < 0]
     assert dn and all(s["negative_gamma_at_target"] for s in dn)
-    assert any("严禁盲目左侧接刀" in s["note"] for s in dn)
+    assert all("负Gamma区下跌" in s["note"] for s in dn)
+    assert all(not s["vanna_damped"] for s in dn)
     assert all(s["dealer_hedge_dir"] == "sell" for s in dn)           # 负 Gamma 下跌 → 追着卖
 
 
@@ -166,6 +181,7 @@ def test_rnd_service_wall_prob_uses_shared_resolver():
         assert out["source"] == "em_1sd" and out["p_below_pw"] is not None
         svc.walls_fn = lambda t, e=None: {"strike_profile": [{"strike": 95.0, "gex": -3.0}, {"strike": 105.0, "gex": 4.0}]}
         assert svc._wall_prob("X", sl, S, res)["source"] == "strike_profile"
+        assert svc._wall_prob("X", sl, S, res, allow_live_walls=False)["source"] == "em_1sd"
         assert svc._wall_prob("X", {}, S, res)["source"] == "strike_profile"
         svc.walls_fn = None
         assert svc._wall_prob("X", {}, S, res)["source"] is None

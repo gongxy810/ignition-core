@@ -483,7 +483,7 @@ class ReplayService:
                     if key in seen:
                         continue
                     seen.add(key)
-                    events.append({"day": self.day, "ts": wall_to_utc(now_t) - 60, "detector": "5.2_hiro_divergence",
+                    events.append({"day": self.day, "ts": wall_to_utc(now_t), "detector": "5.2_hiro_divergence",
                                    "signal": s["signal"], "payload": s})
             detectors["5.2_hiro_divergence"] = {
                 "status": "ok" if "ok" in statuses else (statuses[-1] if statuses else "unavailable"),
@@ -491,7 +491,7 @@ class ReplayService:
         else:
             detectors["5.2_hiro_divergence"] = {"status": "unavailable", "detail": "回放：缺期权流或点位"}
         for e in flow_events(series):
-            events.append({"day": self.day, "ts": wall_to_utc(e["time"]) - 60, "detector": "flow_events",
+            events.append({"day": self.day, "ts": wall_to_utc(e["time"]), "detector": "flow_events",
                            "signal": e["signal"], "payload": e})
         events.sort(key=lambda e: e["ts"])
         return {"ticker": t, "status": "replay", "detectors": detectors, "events": events}

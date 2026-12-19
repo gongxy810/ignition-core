@@ -4,7 +4,7 @@
 
 - FLOW_EXTREME_UP / FLOW_EXTREME_DOWN（流向异动）：单分钟 HIRO 增量 Δ 的稳健 z
   z = (Δ − median(Δ_prev)) / (1.4826 · MAD(Δ_prev))，|z| ≥ Z_EXTREME（Median/MAD 口径与 module3-5 基线一致）；
-  样本不足 MIN_SAMPLES 分钟不判；同向事件至少间隔 EXTREME_GAP_MIN 分钟；当日最多保留 MAX_EXTREME 个（按 |z| 取大）。
+  样本不足 MIN_SAMPLES 分钟不判；同向事件至少间隔 EXTREME_GAP_MIN 分钟；按时间保留最先确认的 MAX_EXTREME 个。
 - FLOW_TURN_UP / FLOW_TURN_DOWN（流向拐头）：15 分钟 HIRO 变化 S15 由负转正 / 由正转负，且翻转前这一段的 |S15| 峰值
   ≥ TURN_Z × 当日此前 |S15| 的中位数（典型摆幅）——过滤零轴附近的来回抖动；拐头事件至少间隔 TURN_GAP_MIN 分钟。
 """
@@ -49,10 +49,10 @@ def flow_events(series: list[dict], key: str = "hiro_usd") -> list[dict]:
         if abs(z) >= Z_EXTREME:
             cand.append((i, float(z)))
     kept: list[tuple[int, float]] = []
-    for i, z in sorted(cand, key=lambda c: -abs(c[1])):
+    for i, z in cand:
         if len(kept) >= MAX_EXTREME:
             break
-        if any(np.sign(z) == np.sign(kz) and abs(times[i] - times[k]) < EXTREME_GAP_MIN * 60 for k, kz in kept):
+        if any(np.sign(z) == np.sign(kz) and times[i] - times[k] < EXTREME_GAP_MIN * 60 for k, kz in kept):
             continue
         kept.append((i, z))
     for i, z in kept:

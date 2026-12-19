@@ -37,14 +37,17 @@ class RndService:
         sl = choices[0]
         result = distribution(sl, view.get('spot'), **params)
         if result.get('status') == 'ok':
-            result['wall_prob'] = self._wall_prob(head.get('ticker'), sl, view.get('spot'), result)
+            result['wall_prob'] = self._wall_prob(
+                head.get('ticker'), sl, view.get('spot'), result, allow_live_walls=not bool(head.get('replay')),
+            )
         return {**head, **result, 'degraded_reason': sl.get('degraded_reason') or head.get('degraded_reason')}
 
-    def _wall_prob(self, ticker, sl, spot, result):
+    def _wall_prob(self, ticker, sl, spot, result, *, allow_live_walls=True):
         """拆墙优先（strike_profile）→ ±1SD EM 兜底 → 都无则 source=None（前端 —）。"""
         try:
             # 锁定同一 expiry（与本切片一致）；profile 由同切片、同持仓约定计算
-            profile = (self.walls_fn(ticker, sl.get('expiry')) or {}).get('strike_profile') if self.walls_fn else None
+            profile = ((self.walls_fn(ticker, sl.get('expiry')) or {}).get('strike_profile')
+                       if allow_live_walls and self.walls_fn else None)
         except Exception:  # noqa: BLE001
             profile = None
         em = em_rails_1sd(spot, (sl.get('skew') or {}).get('atm_iv'), sl.get('tau'))

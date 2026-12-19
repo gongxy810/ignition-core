@@ -49,6 +49,14 @@ def test_flow_events_extreme_is_causal_and_labelled():
     assert not any(e["time"] == 1796895060 + 5 * 60 for e in flow_events(_series(d2)))
 
 
+def test_later_larger_extreme_does_not_replace_confirmed_event():
+    series = _series([0, 1, -1] * 13 + [10, 20])
+    before = [e for e in flow_events(series[:-1]) if e["signal"] == "FLOW_EXTREME_UP"]
+    after = [e for e in flow_events(series) if e["signal"] == "FLOW_EXTREME_UP"]
+    assert len(before) == 1
+    assert after == before
+
+
 def test_flow_events_turn():
     d = np.r_[np.full(60, 1e5), np.full(60, -1e5), np.full(60, 1e5)] + np.random.default_rng(2).normal(0, 1e4, 180)
     turns = [e["signal"] for e in flow_events(_series(d)) if e["signal"].startswith("FLOW_TURN")]

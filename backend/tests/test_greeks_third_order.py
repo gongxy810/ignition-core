@@ -21,7 +21,7 @@ def test_zomma_matches_fd(call):
 @pytest.mark.parametrize("call", [True, False])
 def test_color_matches_fd(call):
     h = 1e-7
-    fd = (_g(tau=TAU + h, call=call)["gamma"] - _g(tau=TAU - h, call=call)["gamma"]) / (2 * h)   # 规格式 = ∂Γ/∂τ
+    fd = (_g(tau=TAU - h, call=call)["gamma"] - _g(tau=TAU + h, call=call)["gamma"]) / (2 * h)
     assert float(_g(call=call)["color"]) == pytest.approx(float(fd), rel=1e-4)
 
 

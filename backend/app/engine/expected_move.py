@@ -50,11 +50,10 @@ def discrete_estimates(mc0: float | None, mp0: float | None, mc_up: float | None
 
 def gtbr(*, S: float, K0: float, tau: float, iv_c: float, iv_p: float, r: float, q: float,
          sig_gk_30m: float | None, dt: float = GT_DT) -> dict:
-    """图 404/409/376/377。Γ_strd = 2Γ(K0)（原文），Θ_strd = Θ_C + Θ_P（年化）。"""
+    """图 404/409/376/377。Γ_strd = Γ_C + Γ_P，Θ_strd = Θ_C + Θ_P（年化）。"""
     gc = greeks(S, K0, tau, iv_c, True, r, q)
     gp = greeks(S, K0, tau, iv_p, False, r, q)
-    gamma_single = float(gc["gamma"])
-    gamma_strd = 2.0 * max(gamma_single, 1e-10)
+    gamma_strd = max(float(gc["gamma"] + gp["gamma"]), 2e-10)
     theta_strd = float(gc["theta"] + gp["theta"])
     ds = float(np.sqrt(2.0 * abs(theta_strd) * dt / gamma_strd))
     out = {"K0": K0, "gamma_strd": gamma_strd, "theta_strd_annual": theta_strd, "dt_years": dt, "delta_s_gt": ds,

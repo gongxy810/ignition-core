@@ -82,17 +82,18 @@ def test_em_block_matches_spec_approximations():
 
 
 def test_gtbr_by_hand():
-    S, K0, tau, iv = 700.0, 700.0, 5 / 252, 0.2
-    out = emm.gtbr(S=S, K0=K0, tau=tau, iv_c=iv, iv_p=iv, r=0.04, q=0.01, sig_gk_30m=0.15)
-    gc, gp = greeks(S, K0, tau, iv, True, 0.04, 0.01), greeks(S, K0, tau, iv, False, 0.04, 0.01)
-    gam = 2 * float(gc["gamma"])
+    S, K0, tau, iv_c, iv_p = 700.0, 700.0, 5 / 252, 0.2, 0.3
+    out = emm.gtbr(S=S, K0=K0, tau=tau, iv_c=iv_c, iv_p=iv_p, r=0.04, q=0.01, sig_gk_30m=0.15)
+    gc = greeks(S, K0, tau, iv_c, True, 0.04, 0.01)
+    gp = greeks(S, K0, tau, iv_p, False, 0.04, 0.01)
+    gam = float(gc["gamma"] + gp["gamma"])
     th = float(gc["theta"] + gp["theta"])
     dt = 30 / 102060
     ds = math.sqrt(2 * abs(th) * dt / gam)                       # 图 377
     assert out["delta_s_gt"] == pytest.approx(ds)
     assert out["gtbr"] == pytest.approx(S * 0.15 * math.sqrt(dt) / ds)
     assert out["regime"] in ("gamma_scalp", "theta_harvest")
-    assert emm.gtbr(S=S, K0=K0, tau=tau, iv_c=iv, iv_p=iv, r=0.04, q=0.01, sig_gk_30m=None)["status"] == "unavailable"
+    assert emm.gtbr(S=S, K0=K0, tau=tau, iv_c=iv_c, iv_p=iv_p, r=0.04, q=0.01, sig_gk_30m=None)["status"] == "unavailable"
 
 
 def test_theta_matches_finite_difference():

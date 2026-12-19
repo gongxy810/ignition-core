@@ -291,9 +291,10 @@ def smile_diagnostics(rows, spot: float, tau: float, *, r=0.0, q=0.0, bf25_hist:
 
 # ---------------- RND + 墙体防坍缩 ----------------
 def walls_collapsed(spot: float, put_wall, call_wall) -> bool:
-    if put_wall is None or call_wall is None:
+    if not all(_finite_pos(x) for x in (spot, put_wall, call_wall)):
         return True
-    return bool(put_wall > spot * 1.002 or call_wall < spot * 0.998 or abs(call_wall - put_wall) < spot * 0.001)
+    spot, put_wall, call_wall = map(float, (spot, put_wall, call_wall))
+    return put_wall > spot * 1.002 or call_wall < spot * 0.998 or call_wall - put_wall < spot * 0.001
 
 
 def separate_walls(strike_profile, spot: float) -> dict:
@@ -383,11 +384,12 @@ def local_rnd(rows, spot: float, tau: float, *, put_wall=None, call_wall=None, s
         if not _finite_pos(r_.get("mid")) or not _finite_pos(r_.get("strike")) or (r_["right"], float(r_["strike"])) in bad:
             continue
         mids.setdefault(float(r_["strike"]), {})[r_["right"]] = float(r_["mid"])
-    fs = [k + d["C"] - d["P"] for k, d in mids.items() if "C" in d and "P" in d and abs(k - spot) <= 0.03 * spot]
+    disc = math.exp(-r * tau)
+    fs = [k + (d["C"] - d["P"]) / disc for k, d in mids.items()
+          if "C" in d and "P" in d and abs(k - spot) <= 0.03 * spot]
     if len(fs) < 2:
         return {"status": "unavailable", "safety": SAFETY, "mid_butterfly": clean}
     F = float(np.median(fs))
-    disc = math.exp(-r * tau)
     ks, cs = [], []
     for k in sorted(mids):
         d = mids[k]
@@ -422,9 +424,8 @@ def local_rnd(rows, spot: float, tau: float, *, put_wall=None, call_wall=None, s
         return {"status": "unavailable", "safety": SAFETY, "mid_butterfly": clean, "detail": "分位数非有限"}
     rw = resolve_walls(spot, put_wall, call_wall, strike_profile, em_rails)
     guard, walls, zero_gamma = rw["wall_guard_triggered"], {"put_wall": rw["put_wall"], "call_wall": rw["call_wall"]}, rw["zero_gamma"]
-    tail = lambda x, below: None if x is None else float(np.interp(x, k, cdf)) if below else float(1 - np.interp(x, k, cdf))  # noqa: E731
     return {"status": "ok", "safety": SAFETY, "F": F, "p10": q_(0.10), "p25": q_(0.25), "mode": float(k[int(np.argmax(pdf))]),
-            "p75": q_(0.75), "p90": q_(0.90), "p_below_pw": tail(walls["put_wall"], True), "p_above_cw": tail(walls["call_wall"], False),
+            "p75": q_(0.75), "p90": q_(0.90), **wall_probabilities(k, cdf, walls),
             "walls": walls, "walls_source": rw["source"], "wall_guard_triggered": bool(guard), "zero_gamma": zero_gamma, "mid_butterfly": clean,
             "grid": {"strike": k.tolist(), "pdf": pdf.tolist(), "cdf": cdf.tolist()}}
 
@@ -519,13 +520,16 @@ def build_future_scenarios(rows, spot: float, tau: float, *, r=0.0, q=0.0, conve
         zg_shock = _first_flip(grid, _gex_curve(sel, grid, tau, d_iv / 100.0, r, q, convention), spot)  # 按本档冲击后 IV 重算
         crossed_zg = zg is not None and (min(spot, tgt) <= zg <= max(spot, tgt))
         end_neg = float(np.interp(tgt, grid, gex)) < -gtol      # 可靠负 Gamma（超过数值容差）
+        supported = gp[np.abs(gp) > gtol]
+        entered_negative = bool(np.any((supported[:-1] > 0) & (supported[1:] < 0)))
         vanna_damped = False
-        if mv < 0 and end_neg and vanna_hedge > 0:
+        if mv < 0 and end_neg and entered_negative and vanna_hedge > 0:
             vanna_hedge *= VANNA_BUFFER_DAMP            # 只削弱正向 Vanna 缓冲（≤25%）；负向 Vanna 卖压绝不削减
             vanna_damped = True
         total = gamma_hedge + vanna_hedge
         if mv < 0 and end_neg:
-            note = "跌破零Gamma进入负Gamma加速，严禁盲目左侧接刀"
+            note = ("跌破零Gamma进入负Gamma加速，严禁盲目左侧接刀" if entered_negative
+                    else "负Gamma区下跌，追跌对冲放大波动，谨慎")
         elif mv > 0 and end_neg:
             note = "负Gamma区上行，追涨对冲放大波动，谨慎"
         elif crossed_zg:

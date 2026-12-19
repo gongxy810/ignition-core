@@ -59,9 +59,9 @@ def greeks(S, K, tau, iv, is_call, r: float = 0.0, q: float = 0.0) -> dict:
     t0 = -S * dq * pd1 * sig / (2.0 * sqt)
     theta = np.where(call, t0 - r * K * dr * ndtr(d2) + q * S * dq * n_d1,
                      t0 + r * K * dr * ndtr(-d2) - q * S * dq * n_md1)
-    # 规格书 07 三阶：Zomma=∂Γ/∂σ、Vomma=∂Vega/∂σ；Color 保持规格原式，实测为 ∂Γ/∂τ（Haug 口径，τ=剩余期限；时间流逝方向需取负）
+    # Color = ∂Γ/∂t = −∂Γ/∂τ，τ 为剩余期限。
     zomma = gamma * (d1 * d2 - 1.0) / sig
-    color = -dq * pd1 / (2.0 * S * tau * ssq) * (2.0 * q * tau + 1.0 + d1 * (2.0 * (r - q) * tau - d2 * ssq) / ssq)
+    color = gamma / (2.0 * tau) * (2.0 * q * tau + 1.0 + d1 * (2.0 * (r - q) * tau - d2 * ssq) / ssq)
     vega = S * dq * pd1 * sqt
     vomma = vega * d1 * d2 / sig
     return {"delta": delta, "gamma": gamma, "vanna": vanna, "charm": charm, "speed": speed, "theta": theta,
