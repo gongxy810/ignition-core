@@ -43,6 +43,21 @@ def annual_minutes(ticker: str) -> int:
     return 252 * (405 if ticker.upper() in {'SPX', 'SPXW', 'XSP', 'NDX', 'RUT', 'VIX'} else 390)
 
 
+@lru_cache(maxsize=4096)
+def _session_close(day: date) -> datetime:
+    return _calendar().session_close(day.isoformat()).to_pydatetime().astimezone(ET)
+
+
+def pm_close_remaining(now: datetime) -> float:
+    """Minutes until the actual regular-session close for a PM settlement."""
+    n = now.astimezone(ET)
+    day = n.date()
+    if not is_trading_day(day):
+        return 0.0
+    start = max(n, datetime.combine(day, OPEN_T, ET))
+    return max(0.0, (_session_close(day) - start).total_seconds() / 60.0)
+
+
 def _today_remaining(now: datetime, session: int = MIN_PER_DAY) -> float:
     n = now.astimezone(ET)
     open_dt = datetime.combine(n.date(), OPEN_T, ET)
@@ -72,6 +87,9 @@ def remaining_minutes(expiry: date, now: datetime, session: int = MIN_PER_DAY) -
     return total + session * _future_sessions(today, expiry)
 
 
-def tau_years(expiry: date, now: datetime, mins_per_year: float = YEAR_MIN) -> float:
+def tau_years(expiry: date, now: datetime, mins_per_year: float = YEAR_MIN, *, pm_0dte: bool = False) -> float:
     """τ_eff = max(剩余分钟, 1) / mins_per_year（最后 5 分钟及之后锁定为至少 1 个交易分钟）。"""
+    if pm_0dte and expiry == now.astimezone(ET).date():
+        remaining = pm_close_remaining(now)
+        return max(remaining, 1.0) / mins_per_year if remaining > 0 else 0.0
     return max(remaining_minutes(expiry, now, mins_per_year / 252), 1.0) / mins_per_year

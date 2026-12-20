@@ -384,7 +384,7 @@ class ReplayService:
                 continue
             chain, spot, at = got
             src = chain.meta["source"]
-            lv = compute_levels(chain, spot, at, mins_per_year=annual_minutes(t), mode="naive", r=self.s.RATE_R, q=self.s.div_yield(t))
+            lv = compute_levels(chain, spot, at, mins_per_year=annual_minutes(t), pm_0dte=t.upper() in {"SPX", "SPXW"}, mode="naive", r=self.s.RATE_R, q=self.s.div_yield(t))
             exps = sorted({e.isoformat() for e in chain.expiry})
             lv.update({"ticker": t, "computed_at": at.isoformat(), "contracts": len(chain),
                        "source": f"回放 · {src} 链快照（到期日 {', '.join(exps[:3])}{' …' if len(exps) > 3 else ''}）"})

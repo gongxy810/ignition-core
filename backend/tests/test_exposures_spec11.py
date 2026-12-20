@@ -49,6 +49,13 @@ def _ref(S, K, tau, r, q, iv, call, Qd):
     return o
 
 
+@pytest.mark.parametrize("day, close_hour", [(date(2026, 12, 18), 16), (date(2026, 11, 27), 13)])
+def test_pm_0dte_clock_uses_session_close(day, close_hour):
+    close = datetime(day.year, day.month, day.day, close_hour, tzinfo=ET)
+    assert tau_years(day, close - timedelta(minutes=2), pm_0dte=True) == pytest.approx(2 / YEAR_MIN)
+    assert tau_years(day, close, pm_0dte=True) == 0.0
+
+
 def test_operator_matches_spec_formulas():
     rng = np.random.default_rng(1)
     n = 60
@@ -138,6 +145,15 @@ def test_recursion_hand_computed_and_revision():
     _feed(st, _row("s", contains_stock_leg=True), _row("m", leg_count=2), _row("n", hh=13))
     assert {k: v for k, v in st.counts.items() if k.startswith("skip")} == {
         "skip_stock_leg": 1, "skip_multi_leg": 1, "skip_non_rth": 1}
+
+
+def test_cross_revision_removes_previously_booked_flow():
+    st = ps.DayPositions("SPY", D1)
+    _feed(st, _row("cross"))
+    assert st.by_key()[(EXP, True, 700.0)][2] > 0
+    _feed(st, _row("cross") | {"cond": "c"})
+    assert st.by_key()[(EXP, True, 700.0)][2] == 0
+    assert st.counts["skip_cross"] == 1
 
 
 def test_scalar_delta_and_tau_match_engine():
@@ -343,6 +359,7 @@ async def test_closed_market_rebuilds_last_session_from_tape(svc_env):
     cleared.bid[:] = 0  # 周末链买价被清空（SPX 实况）：现链算不出，重建仍可用
     await a.on_chain("SPY", cleared, S, {}, clock.t)
     a.tick("SPY")
+    assert a.latest_frame("SPY")["chain_at"] is None
     for scope in ("all", "0dte"):
         for metric in ("gex_usd_1pct", "dex_usd", "vex_usd", "chex_15m_usd", "spex_usd"):
             v = a.view("SPY", model="orderflow", scope=scope, metric=metric)

@@ -14,8 +14,9 @@ from datetime import date, datetime
 import numpy as np
 from scipy.optimize import brentq
 
-from app.engine.clock import YEAR_MIN, tau_years
+from app.engine.clock import YEAR_MIN, pm_close_remaining, tau_years
 from app.engine.greeks import greeks
+from app.timeutil import ET
 
 M = 100.0
 GRID_N = 121                 # §4 图 82/216
@@ -129,9 +130,9 @@ def q_hat(chain: Chain, mode: str) -> np.ndarray:
     raise ValueError(f"本函数不处理口径 {mode}")
 
 
-def taus(chain: Chain, now: datetime, mins_per_year: float = YEAR_MIN) -> np.ndarray:
+def taus(chain: Chain, now: datetime, mins_per_year: float = YEAR_MIN, *, pm_0dte: bool = False) -> np.ndarray:
     cache: dict[date, float] = {}
-    return np.array([cache[e] if e in cache else cache.setdefault(e, tau_years(e, now, mins_per_year)) for e in chain.expiry])
+    return np.array([cache[e] if e in cache else cache.setdefault(e, tau_years(e, now, mins_per_year, pm_0dte=pm_0dte)) for e in chain.expiry])
 
 
 def _strike_sum(K: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -305,7 +306,6 @@ def max_pain(chain: Chain, expiry: date) -> float | None:
 def zero_dte_mask(chain: Chain, now: datetime) -> np.ndarray:
     """§4 图 162：τ ≤ 24h（日历小时）。"""
     from app.engine.clock import SETTLE_T
-    from app.timeutil import ET
     out = []
     for e in chain.expiry:
         settle = datetime.combine(e, SETTLE_T, ET)
@@ -314,13 +314,16 @@ def zero_dte_mask(chain: Chain, now: datetime) -> np.ndarray:
 
 
 def compute_levels(chain: Chain, S: float, now: datetime, *, mode: str = "naive", r: float = 0.0, q: float = 0.0,
-                   kappa: float = KAPPA_DEFAULT, mins_per_year: float = YEAR_MIN) -> dict:
+                   kappa: float = KAPPA_DEFAULT, mins_per_year: float = YEAR_MIN, pm_0dte: bool = False) -> dict:
     """一次算齐 E 节全部点位 + C 节合计（服务层在后台线程调用）。"""
+    if pm_0dte and pm_close_remaining(now) <= 0:
+        today = now.astimezone(ET).date()
+        chain = chain.take(np.array([e > today for e in chain.expiry], dtype=bool))
     clean, stats = preprocess(chain, S)
     if len(clean) == 0:
         return {"status": "insufficient_sample", "preprocess": stats}
     Q = q_hat(clean, mode)
-    tau = taus(clean, now, mins_per_year)
+    tau = taus(clean, now, mins_per_year, pm_0dte=pm_0dte)
     ex = exposures(clean, S, Q, tau, r=r, q=q, mins_per_year=mins_per_year)
     ks, bs = ex["strikes"], ex["by_strike"]
     w = walls(ks, bs["gex_usd_1pct_call"], bs["gex_usd_1pct_put"])

@@ -18,7 +18,7 @@ from datetime import date, time
 
 import numpy as np
 
-from app.engine.clock import OPEN_T, annual_minutes, remaining_minutes
+from app.engine.clock import OPEN_T, annual_minutes, pm_close_remaining, remaining_minutes
 from app.engine.exposures import Chain
 from app.engine.orderflow import Print, classify_option_tick
 from app.timeutil import ET
@@ -113,6 +113,9 @@ class DayPositions:
             c[2] -= old[1]
             c[3] -= old[2]
             c[4] -= old[3]
+        if p.cond in {"c", "d", "h"}:
+            self._bump("skip_cross")
+            return "skip_cross"
         if p.stock_leg:
             self._bump("skip_stock_leg")
             return "skip_stock_leg"
@@ -121,6 +124,11 @@ class DayPositions:
             return "skip_multi_leg"
         et = p.ts.astimezone(ET)
         if et.date() != self.day or not (OPEN_T <= et.time() <= RTH_END):
+            self._bump("skip_non_rth")
+            return "skip_non_rth"
+        pm_0dte = p.expiry == self.day and p.contract.upper().removeprefix("O:").startswith("SPXW")
+        pm_remaining = pm_close_remaining(et) if pm_0dte else None
+        if pm_remaining is not None and pm_remaining <= 0:
             self._bump("skip_non_rth")
             return "skip_non_rth"
         if oi_t1 is None:
@@ -140,7 +148,9 @@ class DayPositions:
             p.price, p.bid, p.ask, p.bid_sz, p.ask_sz, last_diff)[1]
         S, delta = p.spot or spot, None
         if p.iv and p.iv > 0 and S and S > 0:  # 成交当时的 IV 与现价；重启重放结果一致
-            delta = _delta_scalar(S, p.strike, self._tau(p.expiry, p.ts), p.iv, p.is_call, r, q)
+            tau = (max(pm_remaining, 1.0) / annual_minutes(self.ticker)
+                   if pm_remaining is not None else self._tau(p.expiry, p.ts))
+            delta = _delta_scalar(S, p.strike, tau, p.iv, p.is_call, r, q)
         elif delta_lookup is not None:
             delta = delta_lookup(p.ticker, p.expiry, p.is_call, p.strike)
         self._bump("buy" if d > 0 else "sell" if d < 0 else "no_side")

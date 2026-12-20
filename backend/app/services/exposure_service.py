@@ -11,7 +11,7 @@
 """
 from __future__ import annotations
 
-from app.engine.clock import annual_minutes
+from app.engine.clock import annual_minutes, pm_close_remaining
 
 import hashlib
 import json
@@ -163,16 +163,19 @@ class ExposureService:
             log.warning("敞口状态写入失败 %s: %s", p.name, e)
 
     def _spot_at(self, t: str, ts: datetime) -> float | None:
-        """成交行没带标的价（SPX）→ 本地 1m K 线同一分钟收盘；没有则 None（不猜）。"""
+        """成交行缺现价时，只读取成交时已结束的分钟线。"""
+        from bisect import bisect_right
+
         if self.klines is None:
             return None
-        w = (wall(ts) // 60 + 1) * 60
+        cutoff = wall(ts) // 60 * 60
         key = (t, ts.astimezone(ET).date().isoformat())
         c = self._spot_cache.get(key)
-        if c is None or (w not in c["px"] and time.monotonic() - c["at"] > 30.0):
-            c = self._spot_cache[key] = {"at": time.monotonic(), "px": {
-                b["time"]: b["close"] for b in self.klines.bars(*key)}}
-        return c["px"].get(w) or c["px"].get(w - 60)  # 当前分钟未收盘时用上一分钟
+        if c is None or (cutoff not in c["px"] and time.monotonic() - c["at"] > 30.0):
+            px = {b["time"]: b["close"] for b in self.klines.bars(*key) if b.get("close")}
+            c = self._spot_cache[key] = {"at": time.monotonic(), "px": px, "times": sorted(px)}
+        i = bisect_right(c["times"], cutoff) - 1
+        return c["px"][c["times"][i]] if i >= 0 else None
 
     CATCHUP_BUDGET_S = 4.0   # 稳态下单次补读成交的时间预算：超出就先出帧，余下的下一轮接着读（游标已推进）
 
@@ -273,6 +276,9 @@ class ExposureService:
         r, q = self.s.RATE_R, self.s.div_yield(t)
         out = {"ts": now.timestamp(), "day": today.isoformat(), "spot": spot, "r": r, "q": q, "scopes": {},
                "chain_at": None, "calibration": None}
+        pm_0dte = t.upper() in {"SPX", "SPXW"}
+        if pm_0dte and pm_close_remaining(now) <= 0:
+            chain = chain.take(np.array([e > today for e in chain.expiry], dtype=bool))
         for scope in SCOPES:
             c, stats = preprocess(chain, spot, zero_dte_only=scope == "0dte", today=today)
             if not len(c):
@@ -280,7 +286,7 @@ class ExposureService:
                     e == today for e in chain.expiry) else "insufficient_sample", "preprocess": stats}
                 continue
             pos = dealer_positions(c, st, today=today)
-            unit = compute_chain_exposures(spot, c.strike, taus(c, now, annual_minutes(t)), r, q, c.iv, c.is_call, 1.0,
+            unit = compute_chain_exposures(spot, c.strike, taus(c, now, annual_minutes(t), pm_0dte=pm_0dte), r, q, c.iv, c.is_call, 1.0,
                                            bid=c.bid, mins_per_year=annual_minutes(t), charm_dt_mins=15.0)
             U = np.stack([unit[m] for m in METRICS])  # Q̂=1 的单位敞口；各口径只差乘 Q̂
             ks, inv = np.unique(c.strike, return_inverse=True)
@@ -314,7 +320,7 @@ class ExposureService:
                 f = self.compute_frame(t, got[0], self._spot(t, got[1], now), now, None)
                 with self._lock:
                     self._latest[t] = f
-            self._maybe_rebuild(t, now, got[0])
+            self._maybe_rebuild(t, now, got[0], chain_at=got[2])
         st = self.state(t, now) if positions and self.store is not None and not self._stop.is_set() else None
         if got is None or self._stop.is_set():
             return
@@ -342,7 +348,8 @@ class ExposureService:
                     ring.append(f)
 
     # ---------------- 休市：用最近交易日的逐笔重建收盘快照 ----------------
-    def _rebuild(self, t: str, day: date, chain, base: dict, *, marks: list[datetime] | None = None,
+    def _rebuild(self, t: str, day: date, chain, base: dict, *, chain_at: datetime | None = None,
+                 marks: list[datetime] | None = None,
                  on_frame=None, stop: threading.Event | None = None) -> tuple[list[dict], DayPositions | None]:
         """读一遍该日 flow_live，在收盘前 60 / 30 / 10 / 0 分钟各算一帧；读到底的头寸状态一并返回，
         省得再读第二遍。没有成交记录 → ([], 状态)；被中止 → ([], None)。
@@ -362,8 +369,9 @@ class ExposureService:
             spot = px.get(wall(at)) or last_spot
             if not spot or not quotes:
                 return
-            f = self.compute_frame(t, self._tape_chain(quotes, st, chain, day), float(spot), at, st, rebuilt=True)
-            f.update(live=True, rebuilt=True, chain_at=at.timestamp())
+            eligible_chain = chain if chain_at is not None and chain_at <= at else None
+            f = self.compute_frame(t, self._tape_chain(quotes, st, eligible_chain, day), float(spot), at, st, rebuilt=True)
+            f.update(live=True, rebuilt=True, chain_at=chain_at.timestamp() if eligible_chain is not None else None)
             if on_frame is not None:
                 on_frame(at, f)
             else:
@@ -411,7 +419,8 @@ class ExposureService:
         known = self._state.get(t) or self._read_pickle(self._state_path(t, day))
         base = known.base if known is not None and known.day == day else self._base_for(t, day)
         got = self._chains.get(t)
-        _, st = self._rebuild(t, day, got[0] if got else None, base, marks=sorted(marks), on_frame=on_frame, stop=stop)
+        _, st = self._rebuild(t, day, got[0] if got else None, base, chain_at=got[2] if got else None,
+                              marks=sorted(marks), on_frame=on_frame, stop=stop)
         return st is not None
 
     @staticmethod
@@ -434,7 +443,7 @@ class ExposureService:
                      cat(out.iv, rest.iv), cat(out.oi, rest.oi), cat(out.volume, np.zeros(len(rest))),
                      cat(out.bid, rest.bid), cat(out.ask, rest.ask), meta={"source": "tape+chain"})
 
-    def _maybe_rebuild(self, t: str, now: datetime, chain) -> bool:
+    def _maybe_rebuild(self, t: str, now: datetime, chain, *, chain_at: datetime | None = None) -> bool:
         """休市 / 盘后且没有最近交易日的快照 → 重建一次（每日每标的一次，成功后落盘）。返回是否得到快照。"""
         day, today = last_session_day(now), now.astimezone(ET).date()
         with self._lock:
@@ -448,7 +457,7 @@ class ExposureService:
             t0 = time.monotonic()
             known = self._state.get(t) or self._read_pickle(self._state_path(t, d))
             base = known.base if known is not None and known.day == d else self._base_for(t, d)
-            frames, st = self._rebuild(t, d, chain, base)
+            frames, st = self._rebuild(t, d, chain, base, chain_at=chain_at)
             if st is None or self._stop.is_set():
                 return False
             self._rebuilt.add((t, day))

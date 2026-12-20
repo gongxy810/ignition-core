@@ -22,7 +22,7 @@ import numpy as np
 
 from app.engine import hgreeks as H
 from app.engine.call_split import COLD_START_DAYS, baseline_mode, classify_call_rich
-from app.engine.clock import annual_minutes, is_trading_day, last_session_day, tau_years
+from app.engine.clock import annual_minutes, is_trading_day, last_session_day, pm_close_remaining, tau_years
 from app.engine.exposures import METRICS
 from app.engine.liq_flex import (LiqFlexEngine, chain_size_backed, evaluate_microstructure_resonance, frame_from_chain,
                                  secs_to_close)
@@ -283,11 +283,11 @@ class MicroService:
         if not f or chain is None or not len(chain) or expiry is None:
             return {"spot": None, "call_wall": None, "volume_gt_oi_wall_flow": False}
         now = self.now_fn()
-        exp = self._pick_expiry(chain, now, expiry)
+        exp = self._pick_expiry(chain, now, expiry, pm_0dte=t.upper() in {"SPX", "SPXW"})
         if exp is None:
             return {"spot": None, "call_wall": None, "volume_gt_oi_wall_flow": False, "detail": "微笑期限不在最新链中"}
         spot = float(f["spot"])
-        tau = tau_years(exp, now, annual_minutes(t))
+        tau = tau_years(exp, now, annual_minutes(t), pm_0dte=t.upper() in {"SPX", "SPXW"})
         r, q = float(f.get("r") or 0.0), float(f.get("q") or 0.0)
         rows = self._slice_rows(chain, exp)
         lv = H.slice_levels(rows, spot, tau, r, q, WALL_CONVENTION)
@@ -360,14 +360,15 @@ class MicroService:
 
     # ---------------- 同期限切片 / 墙体 profile / 5 分钟观测 ----------------
     @staticmethod
-    def _pick_expiry(chain, now, expiry=None):
-        exps = sorted(set(chain.expiry))
+    def _pick_expiry(chain, now, expiry=None, *, pm_0dte=False):
+        today = now.astimezone(ET).date()
+        closed = pm_0dte and pm_close_remaining(now) <= 0
+        exps = sorted({e for e in chain.expiry if e >= today and not (closed and e == today)})
         if expiry is not None:
             if isinstance(expiry, str):
                 expiry = date.fromisoformat(expiry[:10])
             return expiry if expiry in exps else None
-        today = now.astimezone(ET).date()
-        return today if today in exps else exps[0]
+        return exps[0] if exps else None
 
     @staticmethod
     def _slice_rows(chain, exp) -> list[dict]:
@@ -385,7 +386,9 @@ class MicroService:
         spot = float(spot)
         if not (np.isfinite(spot) and spot > 0):
             return
-        exp = self._pick_expiry(chain, now)
+        exp = self._pick_expiry(chain, now, pm_0dte=t.upper() in {"SPX", "SPXW"})
+        if exp is None:
+            return
         atm = _atm_iv_of([{"strike": float(chain.strike[i]), "iv": float(chain.iv[i])} for i in range(len(chain))
                           if chain.expiry[i] == exp and np.isfinite(chain.iv[i])], spot)
         self._push_obs(t, exp, now.timestamp(), spot, atm)
@@ -416,11 +419,11 @@ class MicroService:
         if not f or chain is None or not len(chain):
             return {"strike_profile": []}
         now = self.now_fn()
-        exp = self._pick_expiry(chain, now, expiry)
+        exp = self._pick_expiry(chain, now, expiry, pm_0dte=t.upper() in {"SPX", "SPXW"})
         if exp is None:
             return {"strike_profile": [], "expiry": str(expiry), "detail": "该到期日不在最新链中"}
         spot = float(f["spot"])
-        tau = tau_years(exp, now, annual_minutes(t))
+        tau = tau_years(exp, now, annual_minutes(t), pm_0dte=t.upper() in {"SPX", "SPXW"})
         r, q = float(f.get("r") or 0.0), float(f.get("q") or 0.0)
         return {"strike_profile": self._slice_profile(self._slice_rows(chain, exp), spot, tau, r, q),
                 "expiry": exp.isoformat(), "convention": WALL_CONVENTION}
@@ -437,9 +440,11 @@ class MicroService:
             return {"ticker": t, "status": "no_data", "safety": H.SAFETY}
         spot = float(f["spot"])
         today = now.astimezone(ET).date()
-        exp = self._pick_expiry(chain, now)
+        exp = self._pick_expiry(chain, now, pm_0dte=t.upper() in {"SPX", "SPXW"})
         clock_mpy = annual_minutes(t)
-        tau = tau_years(exp, now, clock_mpy)
+        if exp is None:
+            return {"ticker": t, "status": "no_active_expiry", "safety": H.SAFETY}
+        tau = tau_years(exp, now, clock_mpy, pm_0dte=t.upper() in {"SPX", "SPXW"})
         r, q = float(f.get("r") or 0.0), float(f.get("q") or 0.0)
         rows = self._slice_rows(chain, exp)
         profile = self._slice_profile(rows, spot, tau, r, q)

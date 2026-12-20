@@ -211,7 +211,7 @@ class ChainService:
         def work():
             chain = chain_from_snapshot_rows(rows)
             chain.meta["source"] = src
-            lv = compute_levels(chain, spot, now, mins_per_year=annual_minutes(ticker), mode="naive", r=self.s.RATE_R, q=self.s.div_yield(ticker))
+            lv = compute_levels(chain, spot, now, mins_per_year=annual_minutes(ticker), pm_0dte=ticker.upper() in {"SPX", "SPXW"}, mode="naive", r=self.s.RATE_R, q=self.s.div_yield(ticker))
             deltas = {(ticker, e, bool(c), round(float(k), 3)): float(d)
                       for k, c, e, d in zip(chain.strike, chain.is_call, chain.expiry, chain.delta_vendor)
                       if d == d}

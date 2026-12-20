@@ -61,18 +61,14 @@ def build_rows(a) -> tuple[list[tuple], Counter, list[str]]:
     con_k, con_db = rp.ro(rp.DATA / "klines" / "chart-prices.sqlite"), rp.ro(DB)
     spy = [b for b in rp.rv.rth_bars(rp.load_bars(con_k, "SPY", a.day)) if b.get("volume")]
     dv = rp.bl.bucket_values(spy, lambda b: b["close"] * b["volume"]) if spy else {}
-    spy_avg = sum(dv.values()) / len(dv) if dv else None
     rows, cnt, notes = [], Counter(), []
     day0 = int(datetime.fromisoformat(a.day).replace(tzinfo=timezone.utc).timestamp())   # 当日 00:00（wall 标签按 UTC 计）
     for t in [x.strip().upper() for x in a.tickers.split(",") if x.strip()]:
         print(f"[{t}] 回放 …", file=sys.stderr)
         scan = rp.scan_flow(con_db, a.day, t)
-        res = rp.replay_ticker(con_k, con_db, a.day, t, spy_avg, scan, modes=("prov",))["prov"]
+        res = rp.replay_ticker(con_k, con_db, a.day, t, dv, scan, modes=("prov",))["prov"]
         evs = [(DET[e["det"]], e["mod"], e["sig"]) for e in res.events]
-        tb = {x["time"]: x["close"] for x in rp.rv.rth_bars(rp.load_bars(con_k, t, a.day))}
-        def spot_at(ts, tb=tb):
-            w = int(ts.astimezone(rp.ET).replace(tzinfo=rp.timezone.utc).timestamp()) // 60 * 60 + 60
-            return tb.get(w) or tb.get(w - 60)
+        spot_at = rp.completed_spot_lookup(rp.rv.rth_bars(rp.load_bars(con_k, t, a.day)))
         wh = rp.replay_whales(a.day, t, scan, spot_at)
         evs += [("5.4_whale_sweep", w["mod"], w["sig"]) for w in wh["signals"]["relaxed"]]
         for det, mod, s in evs:

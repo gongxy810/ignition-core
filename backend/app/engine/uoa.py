@@ -210,12 +210,12 @@ def resolve(trades: list[FlowTrade]) -> tuple[list[tuple[str, list[Leg]]], list[
         return [(classify_strategy(legs) or OTHER, legs)], []
 
     legs = merge_legs(trades)
-    if len(legs) < 4 or size_ratio(legs) < RATIO_MAX or any(t.stock_leg or t.cond in STOCK_CONDS for t in trades):
+    if len(legs) < 4 or size_ratio(legs) <= RATIO_MAX or any(t.stock_leg or t.cond in STOCK_CONDS for t in trades):
         return whole(trades, legs)
     orders, resid = [], []
     for sub in ms_clusters(trades, *STEP21):
         sl = merge_legs(sub)
-        if len(sl) < 4 or size_ratio(sl) < RATIO_MAX:
+        if len(sl) < 4 or size_ratio(sl) <= RATIO_MAX:
             o, r = whole(sub, sl)
         else:
             o, left = peck(sl)
@@ -458,7 +458,7 @@ class UoaEngine:
                     for cid in {self._owner.get(t.uid) for t in cl} - {None}:
                         self.cards[cid] = self._new[cid] = {**self.cards[cid], "note": "多腿子单，未找到配对腿"}
                     continue
-                if len(legs) < 4 or size_ratio(legs) < RATIO_MAX:
+                if len(legs) < 4 or size_ratio(legs) <= RATIO_MAX:
                     orders = [(classify_strategy(legs) or OTHER, legs)]
                 else:
                     orders, _ = peck(legs)

@@ -70,10 +70,11 @@ def judge(ev: dict, closes: dict[int, float], horizons: list[int]) -> dict:
     h15 = 15 if 15 in horizons else horizons[0]
     if d and h15 in out["fwd"]:
         out["false_pos"] = out["fwd"][h15] <= 0
-    elif not d and sig.get("k_pin") is not None:
+    pin = sig.get("pin_strike", sig.get("k_pin"))
+    if not d and pin is not None:
         p15 = closes.get(mod + h15)
         if p15:
-            out["false_pos"] = abs(p15 - sig["k_pin"]) >= abs(p0 - sig["k_pin"])
+            out["false_pos"] = abs(p15 - pin) >= abs(p0 - pin)
     return out
 
 
@@ -106,21 +107,16 @@ def main() -> None:
 
     spy = [b for b in rv.rth_bars(rp.load_bars(con_k, "SPY", day)) if b.get("volume")]
     spy_dv = bl.bucket_values(spy, lambda b: b["close"] * b["volume"]) if spy else {}
-    spy_avg = float(np.mean(list(spy_dv.values()))) if spy_dv else None
 
     L = [f"模块 5 每日盘后回测 · {day} · 临时基线（≥2 天）口径 · 只读", f"阈值：5.1 盘口 Z ≥ {a.cancel_z:g}（规格 2）；5.3 CHEX ≥ P{a.chex_pct:g}（规格 P80）", "=" * 64]
-    tot, fps, rows = 0, 0, []
+    tot, fps, judged, rows = 0, 0, 0, []
     for t in tickers:
         print(f"[{t}] 重放 …", file=sys.stderr)
         scan = rp.scan_flow(con_db, day, t)
-        res = rp.replay_ticker(con_k, con_db, day, t, spy_avg, scan, modes=("spec", "prov"))
+        res = rp.replay_ticker(con_k, con_db, day, t, spy_dv, scan, modes=("spec", "prov"))
         rth = rv.rth_bars(rp.load_bars(con_k, t, day))
         closes = {bl.minute_of_day(b["time"] % 86400): b["close"] for b in rth}
-        tb = {x["time"]: x["close"] for x in rth}
-
-        def spot_at(ts, tb=tb):
-            w = int(ts.astimezone(rp.ET).replace(tzinfo=rp.timezone.utc).timestamp()) // 60 * 60 + 60
-            return tb.get(w) or tb.get(w - 60)
+        spot_at = rp.completed_spot_lookup(rth)
         wh = rp.replay_whales(day, t, scan, spot_at)
 
         rec_p, rec_s = res["prov"], res["spec"]
@@ -147,7 +143,9 @@ def main() -> None:
             j = judge(e, closes, horizons)
             wall = 9 * 3600 + 30 * 60 + (e["mod"] + 1) * 60
             tot += 1
-            fps += bool(j["false_pos"])
+            if j["false_pos"] is not None:
+                judged += 1
+                fps += j["false_pos"]
             L.append(f"   {rp.hhmm(wall)} | {det} | {e['sig']['signal']} | {key_value(det, e['sig'])} | "
                      + " ".join(pct(j['fwd'].get(h)) for h in horizons)
                      + f" | {pct(j['mfe'])}/{pct(j['mae'])} | " + ("是" if j["false_pos"] else "否" if j["false_pos"] is not None else "—")
@@ -157,7 +155,7 @@ def main() -> None:
         for det, cnt in rec_p.funnel.items():
             L.append(f"  漏斗 {det}：" + "；".join(f"{k} {v}" for k, v in cnt.items()))
     L += ["", "-" * 64, f"合计触发 {tot} 个；按「15 分钟方向收益 ≤ 0」判定的误报 {fps} 个"
-          + (f"（{fps / tot:.0%}）" if tot else ""),
+          + (f"（{fps / judged:.0%}）" if judged else ""),
           "说明：层级/墙/翻转位用供应商热力图近似（回放没有当日 dealer 链）；5.4 的 VEX 取自线上落库的 vex_history（本地 BS 公式；该表上线前的日期没有记录 → 5.4 无数据）；spex 本地无来源；"
           "鲸鱼扫单用 flow_live 的 has_sweep 做代理（无逐笔交易所/ISO）。单日结果仅供核对口径。"]
     text = "\n".join(L)

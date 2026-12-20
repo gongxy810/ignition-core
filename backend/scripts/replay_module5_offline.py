@@ -39,7 +39,7 @@ from app.engine import signals as sg           # noqa: E402
 from app.engine.sweep_proxy import sweep_proxy_fills, _bs_delta  # noqa: E402,F401
 from app.engine.clock import tau_years         # noqa: E402
 from app.engine.heatmap_profile import profile_from_data  # noqa: E402
-from app.timeutil import ET, wall_to_utc       # noqa: E402
+from app.timeutil import ET, wall, wall_to_utc       # noqa: E402
 
 DATA = ROOT / "data"
 PERIODS = [(0, 30, "09:30-10:00"), (30, 150, "10:00-12:00"), (150, 270, "12:00-14:00"),
@@ -223,7 +223,25 @@ def tod_z(v, hist_by_bucket, b, mode, log, sparse=False):
     return bl.tod_z(v, pooled, log_transform=log, w=max(len(pooled), 1), min_samples=3)
 
 
-def replay_ticker(con_k, con_db, day: str, t: str, spy_dollar: float | None, flow_scan: dict | None,
+def completed_spot_lookup(bars):
+    prices = {bar["time"]: bar["close"] for bar in bars if bar.get("close")}
+    times = sorted(prices)
+
+    def spot_at(ts):
+        cutoff = wall(ts) // 60 * 60
+        i = bisect_right(times, cutoff) - 1
+        return prices[times[i]] if i >= 0 else None
+
+    return spot_at
+
+
+def completed_dollar_average(buckets, minute_end):
+    completed = (minute_end % 86400 - bl.RTH_OPEN_SOD) // 300
+    values = [value for bucket, value in buckets.items() if bucket < completed]
+    return float(np.mean(values)) if values else None
+
+
+def replay_ticker(con_k, con_db, day: str, t: str, spy_dollar: dict[int, float], flow_scan: dict | None,
                   modes: tuple = ("spec", "relaxed")) -> dict:
     bars = load_bars(con_k, t, day)
     rth = rv.rth_bars(bars)
@@ -392,9 +410,9 @@ def replay_ticker(con_k, con_db, day: str, t: str, spy_dollar: float | None, flo
             rec.add("5.3 Charm钉住", mod, r53)
             # ---- 5.4 Vanna（vex_1vol_usd 无本地来源）
             ref_now, ref_15, _ = si.iv_pair(ivh, now_dt, "atm_ref", 900, 360)
-            avg_dv = float(np.mean([v for k, v in dollar.items() if k < b])) if dollar and any(k < b for k in dollar) else None
+            avg_dv = completed_dollar_average(dollar, now_t)
             if avg_dv is None and t == "SPX":
-                avg_dv = spy_dollar
+                avg_dv = completed_dollar_average(spy_dollar, now_t)
             vex_at = lambda ts_: (vex_val[bisect_right(vex_ts, ts_) - 1]                       # noqa: E731
                                   if vex_ts and bisect_right(vex_ts, ts_) and ts_ - vex_ts[bisect_right(vex_ts, ts_) - 1] <= 900 else None)
             s54 = {"iv_15m_diff_pts": round((ref_now - ref_15) * 100, 10) if ref_now and ref_15 else None,
@@ -481,18 +499,14 @@ def main() -> None:
     con_k, con_db = ro(DATA / "klines" / "chart-prices.sqlite"), ro(DATA / "db" / "ignition.db")
     spy = [b for b in rv.rth_bars(load_bars(con_k, "SPY", a.day)) if b.get("volume")]
     spy_dv = bl.bucket_values(spy, lambda b: b["close"] * b["volume"]) if spy else {}
-    spy_avg = float(np.mean(list(spy_dv.values()))) if spy_dv else None
     L = [f"# 模块 5 离线复盘 · {a.day}（只读、不联网）", ""]
     results, whales = {}, {}
     for t in tickers:
         print(f"[{t}] 扫描逐笔期权流 …", file=sys.stderr)
         scan = scan_flow(con_db, a.day, t)
         print(f"[{t}] 分钟级重放 …", file=sys.stderr)
-        results[t] = replay_ticker(con_k, con_db, a.day, t, spy_avg, scan)
-        tb = {x["time"]: x["close"] for x in rv.rth_bars(load_bars(con_k, t, a.day))}
-        def spot_at(ts, tb=tb):
-            w = int(ts.astimezone(ET).replace(tzinfo=timezone.utc).timestamp()) // 60 * 60 + 60
-            return tb.get(w) or tb.get(w - 60)
+        results[t] = replay_ticker(con_k, con_db, a.day, t, spy_dv, scan)
+        spot_at = completed_spot_lookup(rv.rth_bars(load_bars(con_k, t, a.day)))
         whales[t] = replay_whales(a.day, t, scan, spot_at)
     for mode, title in (("spec", "默认规格门控"), ("relaxed", "临时放宽冷启动门控")):
         L += [f"## 一、状态分布 · {title}", ""]
