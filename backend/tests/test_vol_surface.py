@@ -204,6 +204,7 @@ def test_inverted_iv_is_not_treated_as_calendar_arbitrage():
 def test_term_structure_and_cone_tenors(cal):
     _, _, r = cal
     t = vs.term_structure(r["params"], r["slices"], NOW, 390)
+    assert t["tenors"]["7d"]["atm_iv"] == pytest.approx(SIG0, abs=0.002)
     assert t["tenors"]["30d"]["atm_iv"] == pytest.approx(SIG0, abs=0.002) and t["contango_60_30"] == pytest.approx(0, abs=0.002)
     assert all(f["sigma_fwd"] == pytest.approx(SIG0, abs=0.01) for f in t["forward_iv"])
     c = vs.cone_iv(r["params"])
@@ -427,6 +428,18 @@ async def test_service_quotes_push_micro_cone_and_replay(settings):
             assert p["front"]["richness_put"] == pytest.approx(0, abs=0.03) and p["30d"]["richness_put"] is None
             v = await get("/api/vol/surface", ticker="SPY")
             assert v["live"] and v["slices"] == s["slices"]
+            for label in ("7d", "30d"):
+                tenor = v[f"const_{label}"]
+                assert tenor == v["term"]["tenors"][label]
+                assert tenor["nrr"] == pytest.approx(-tenor["rr25"] / tenor["atm_iv"])
+                assert tenor["nbf"] == pytest.approx(tenor["bf25"] / tenor["atm_iv"])
+            skew = v["slices"][0]["skew"]
+            assert skew["rr25"] == pytest.approx(skew["iv_25c"] - skew["iv_25p"])
+            assert skew["nrr"] == pytest.approx(-skew["rr25"] / skew["atm_iv"])
+            saved = {k: val for k, val in v.items() if k not in {"const_7d", "const_30d"}}
+            restored = svc._with_constant_tenors("SPY", saved)
+            assert restored["const_7d"] == v["const_7d"]
+            assert restored["const_30d"] == v["const_30d"]
             # 一帧坏数据不清掉好曲面
             empty = make_chain(NOW, EXPS[:1])[0]
             empty.bid[:] = 0

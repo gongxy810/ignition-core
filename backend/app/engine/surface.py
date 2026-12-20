@@ -282,8 +282,42 @@ def interp_params(surface: list[dict], tau: float) -> dict | None:
     return None
 
 
+def interp_total_variance(surface: list[dict], tau: float) -> dict | None:
+    """Interpolate total variance at fixed log-forward moneyness, without extrapolation."""
+    if not np.isfinite(tau) or tau <= 0:
+        return None
+    valid = []
+    for p in surface:
+        t, theta, rho, psi = (p[key] for key in ("tau", "theta", "rho", "psi"))
+        if (p.get("success", True) and np.isfinite([t, theta, rho, psi]).all()
+                and t > 0 and theta > 0 and abs(rho) < 1 and psi >= 0):
+            valid.append(p)
+    valid.sort(key=lambda p: p["tau"])
+    for p in valid:
+        if abs(p["tau"] - tau) < 1e-12:
+            return {**p, "tau": tau}
+    for a, b in zip(valid, valid[1:]):
+        if a["tau"] < tau < b["tau"]:
+            weight = (tau - a["tau"]) / (b["tau"] - a["tau"])
+            near = a["theta"], a["rho"], a["psi"]
+            far = b["theta"], b["rho"], b["psi"]
+
+            def variance_at(k):
+                w1, w2 = essvi_w(k, *near), essvi_w(k, *far)
+                return w1 + weight * (w2 - w1)
+
+            return {"tau": tau, "variance_at": variance_at}
+    return None
+
+
+def total_variance(p: dict, k):
+    if "variance_at" in p:
+        return p["variance_at"](k)
+    return essvi_w(k, p["theta"], p["rho"], p["psi"])
+
+
 def sigma_at(p: dict, k: float) -> float:
-    return float(np.sqrt(max(float(essvi_w(k, p["theta"], p["rho"], p["psi"])), 0.0) / p["tau"]))
+    return float(np.sqrt(max(float(total_variance(p, k)), 0.0) / p["tau"]))
 
 
 def sigma_atm(p: dict) -> float:
@@ -302,7 +336,7 @@ def k_for_delta(p: dict, delta: float) -> float | None:
     call = delta > 0
     dc = delta if call else delta + 1.0
     z = float(ndtri(dc))
-    w = lambda k: float(essvi_w(k, p["theta"], p["rho"], p["psi"]))  # noqa: E731
+    w = lambda k: float(total_variance(p, k))  # noqa: E731
     k = 0.0
     for _ in range(100):
         wk = max(w(k), 1e-12)
@@ -342,6 +376,13 @@ def skew_metrics(p: dict) -> dict:
         "tilt_txn": {"status": "unavailable"}, "richness": {"status": "unavailable"},
         "flex": (0.5 * ((c15 + p15) / (2 * atm) + (c25 + p25) / (2 * atm) - 2.0) * 100.0) if ok else None,
     }
+
+
+def normalized_skew(m: dict) -> dict:
+    atm = m["atm_iv"]
+    rr, bf = m["rr25"], m["bf25"]
+    return {"nrr": -rr / atm if atm is not None and atm > 0 and rr is not None else None,
+            "nbf": bf / atm if atm is not None and atm > 0 and bf is not None else None}
 
 
 def shear(strikes: np.ndarray, iv_raw: np.ndarray, atm: float) -> float | None:
@@ -385,6 +426,7 @@ def compute_surface(chain: Chain, S: float, now: datetime, *, r: float, events: 
     for sl, p in zip(good, params):
         p = {**p, "tau": sl["tau"]}
         sm = skew_metrics(p)
+        sm.update(normalized_skew(sm))
         fit = essvi_w(sl["k"], p["theta"], p["rho"], p["psi"])
         out_slices.append({**_slim(sl), "essvi": p, "skew": sm,
                            "svi_raw": fit_raw_svi(sl["k"], sl["w_mkt"], sl["vega"]),

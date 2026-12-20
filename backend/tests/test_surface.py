@@ -115,6 +115,27 @@ def test_skew_formulas_by_hand():
     assert m["richness"]["status"] == "unavailable"
 
 
+def test_fixed_moneyness_total_variance_and_forward_delta():
+    near = {"tau": .04, "theta": .0016, "rho": -.9, "psi": .05}
+    far = {"tau": .10, "theta": .00625, "rho": .2, "psi": .12}
+    tau = .07
+    p = sf.interp_total_variance([near, far], tau)
+    assert sf.sigma_atm(p) == pytest.approx(np.sqrt((.0016 + .00625) / (2 * tau)))
+    assert sf.sigma_at(p, .10) == pytest.approx(.292613421272348, abs=1e-12, rel=0)
+    for delta in (-.25, .25):
+        k = sf.k_for_delta(p, delta)
+        assert sf.fwd_delta(k, sf.total_variance(p, k), delta > 0) == pytest.approx(delta)
+    m = sf.skew_metrics(p)
+    norm = sf.normalized_skew(m)
+    assert m["rr25"] == pytest.approx(m["iv_25c"] - m["iv_25p"])
+    assert norm["nrr"] == pytest.approx(-m["rr25"] / m["atm_iv"])
+    assert norm["nbf"] == pytest.approx(m["bf25"] / m["atm_iv"])
+    assert sf.normalized_skew({**m, "atm_iv": 0}) == {"nrr": None, "nbf": None}
+    assert sf.interp_total_variance([near, far], .02) is None
+    assert sf.interp_total_variance([near, {**far, "success": False}], tau) is None
+    assert sf.interp_total_variance([near], near["tau"]) == near
+
+
 def test_interp_forward_event_shear_liquidity():
     a, b = true_params(0.1), true_params(0.3)
     lam = 0.25

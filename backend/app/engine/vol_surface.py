@@ -39,7 +39,7 @@ SHEAR_MIN_DELTA = 0.05      # [工程口径] Shear 只看 |Δ| ≥ 0.05 的虚�
 SMOOTH_S = 30.0
 TXN_WINDOW_S = 30.0
 TXN_MIN = 5                 # [工程口径] 一次成交回归至少 5 笔
-TENORS_D = (30, 60, 90)     # 日历日
+TENORS_D = (7, 30, 60, 90)     # 日历日
 FACTORS = ("tilt_call", "tilt_put", "richness_call", "richness_put", "flex", "shear",
            "liq_otm_call", "liq_otm_put", "liq_itm_call", "liq_itm_put")
 
@@ -700,10 +700,11 @@ def _fit_slices(built: list[dict], S: float, raw_svi: bool) -> dict:
     return {"status": "ok", "spot": S, "slices": out, "skipped": bad, "params": params, "raw": good, "arb": arb}
 
 
-def metrics(p: dict) -> dict:
+def metrics(p: dict, *, normalized: bool = True) -> dict:
     """九点固定 Δ、RR25 / BF25、ATM 归一化、Tilt、Flex；附 ±0.15Δ 的 k，供成交回归用。"""
     m = sf.skew_metrics(p)
     return {"atm_iv": m["atm_iv"], "rr25": m["rr25"], "bf25": m["bf25"], "iv_25c": m["iv_25c"], "iv_25p": m["iv_25p"],
+            **(sf.normalized_skew(m) if normalized else {}),
             "tilt_call": m["tilt_call_quote"], "tilt_put": m["tilt_put_quote"], "flex": m["flex"],
             "grid": [{**g, "ratio": n["ratio"]} for g, n in zip(m["grid"], m["normalized"])],
             "k15c": sf.k_for_delta(p, 0.15), "k15p": sf.k_for_delta(p, -0.15)}
@@ -728,8 +729,10 @@ def tau_calendar(days: int, now: datetime, session: int) -> float:
 def term_structure(params: list[dict], slices: list[dict], now: datetime, session: int) -> dict:
     tenors = {}
     for d in TENORS_D:
-        p = at_tau(params, tau_calendar(d, now, session))
-        tenors[f"{d}d"] = None if p is None else {"tau": p["tau"], **metrics(p)}
+        tau = tau_calendar(d, now, session)
+        constant = d in (7, 30)
+        p = sf.interp_total_variance(params, tau) if constant else at_tau(params, tau)
+        tenors[f"{d}d"] = None if p is None else {"tau": p["tau"], **metrics(p, normalized=constant)}
     iv = lambda k: None if tenors[k] is None else tenors[k]["atm_iv"]  # noqa: E731
     c = iv("60d") - iv("30d") if iv("60d") is not None and iv("30d") is not None else None
     fwd = []
