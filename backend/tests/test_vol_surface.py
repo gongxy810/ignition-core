@@ -45,6 +45,15 @@ def test_clock_denominators_and_tail_floor():
     assert vs.day_minutes(half, 390) == 210 and vs.day_minutes(date(2026, 12, 25), 390) == 0
 
 
+def test_pm_expiry_uses_actual_close_in_slice():
+    late = datetime(2026, 12, 10, 15, 58, tzinfo=ET)
+    ctx = vs.Ctx(session=405, american=False, pm_0dte=True)
+    ch, _ = make_chain(NOW, [NOW.date()])
+    assert vs.build_slice(ch, NOW.date(), 700, late, ctx)["tau"] == pytest.approx(2 / 102060)
+    settled = vs.build_slice(ch, NOW.date(), 700, late + timedelta(minutes=2), ctx)
+    assert settled["status"] == "unavailable" and settled["tau"] == 0.0
+
+
 def test_tau_eff_overnight_weight():
     """周四 11:00 → 周五：RTH 300 + 390 分钟，1 个隔夜。"""
     assert vs.tau_eff(date(2026, 12, 11), NOW, 390) == pytest.approx((0.6 * 690 / 390 + 0.4) / 252)
@@ -86,6 +95,35 @@ def test_implied_forward_q_and_shrink():
     none = vs.implied_forward([], [], [], [], [], S, S, tau, r, 0.02)
     assert none["q_htb"] == 0.02 and none["F"] == pytest.approx(S * math.exp(0.02 * tau))
     assert vs.implied_forward([], [], [], [], [], S, S, tau, r)["status"] == "insufficient_sample"
+
+
+def test_invalid_forward_and_iv_below_solver_floor():
+    ch, _ = make_chain(NOW, [NOW.date()])
+    for side, mid in ((ch.is_call, 1.0), (~ch.is_call, 800.0)):
+        ch.bid[side], ch.ask[side] = mid - .05, mid + .05
+    sl = vs.build_slice(ch, NOW.date(), 700, NOW, EU)
+    assert sl["status"] == sl["forward"]["status"] == "invalid_forward"
+    assert sl["forward"]["F"] is None
+    assert vs.calibrate(ch, 700, NOW, EU)["status"] == "invalid_forward"
+    tau = 2 / 98280
+    price = 0.5 * sf.b76_price(6000, 6000, tau, vs.IV_LO, True, R)
+    assert np.isnan(vs.iv_european([price], 6000, [6000], tau, [True], R)[0])
+
+
+def test_forward_iv_checks_inputs_before_dividing():
+    assert sf.forward_iv(.2, .02, .3, .02) is None
+    assert sf.forward_iv(.2, .02, float("nan"), .03) is None
+    assert sf.forward_iv(.3, .02, .2, .03) is None
+    assert sf.forward_iv(.2, .01, .3, .03) == pytest.approx(math.sqrt(.115))
+
+
+def test_arbitrage_failure_does_not_publish_fitted_slices(monkeypatch):
+    ch, _ = make_chain(NOW, [NOW.date()])
+    diag = {"ok": False, "by_expiry": [{"butterfly_min": -.1}]}
+    monkeypatch.setattr(vs, "arb_report", lambda *_: diag)
+    out = vs.calibrate(ch, 700, NOW, EU)
+    assert out["status"] == "unavailable"
+    assert out["arb"] == diag and out["slices"] == [] and out["params"] == []
 
 
 def test_bs2002_against_binomial_tree():
@@ -246,7 +284,14 @@ def test_event_variance_both_directions():
     assert vs.sigma_event(term, base, 5) == pytest.approx(ev) and vs.sigma_base(term, ev, 5) == pytest.approx(base)
     assert vs.event_move(ev) == pytest.approx(math.sqrt(2 / math.pi) * ev / math.sqrt(252))
     assert vs.event_sigma_from_move(vs.event_move(ev)) == pytest.approx(ev)
-    assert vs.sigma_event(0.1, 0.2, 5) == 0.0 and vs.sigma_base(0.1, 0.9, 5) is None   # 负方差：不造数
+    assert vs.sigma_event(0.1, 0.2, 5) is None and vs.sigma_base(0.1, 0.9, 5) is None   # 负方差：不造数
+    event = vs.Event(date(2026, 12, 15), "BMO")
+    slices = [
+        {"expiry": "2026-12-14", "tau": 1 / 252, "skew": {"atm_iv": .30}},
+        {"expiry": "2026-12-15", "tau": 3 / 252, "skew": {"atm_iv": .20}},
+        {"expiry": "2026-12-16", "tau": 3 / 252, "skew": {"atm_iv": .20}},
+    ]
+    assert vs.event_block(slices, event, NOW)["status"] == "unavailable"
     e = vs.Event(date(2026, 12, 14), "AMC", "财报")
     sl = []
     for x, d in (("2026-12-11", 1.5), ("2026-12-18", 6.0), ("2027-01-15", 24.0)):

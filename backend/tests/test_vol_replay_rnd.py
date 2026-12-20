@@ -58,6 +58,18 @@ def test_closed_form_moments_and_tails():
     assert len(v['K_grid']) == 4000 and v['K_grid'][0] == 25 and v['K_grid'][-1] == 600
 
 
+def test_narrow_rnd_grid_reports_mass_without_changing_pdf_or_cdf():
+    flat_iv = math.sqrt(SL["essvi"]["theta"] / SL["tau"])
+    models = [SL, {**SL, "essvi": None, "observations": [{"strike": k, "iv": flat_iv} for k in (90, 100, 110)]}]
+    expected_mass = ndtr((math.log(1.05) + .02) / .2) - ndtr((math.log(.95) + .02) / .2)
+    for model in models:
+        v = rnd.distribution(model, 100, low=.95, high=1.05)
+        assert v["grid_mass"] == pytest.approx(expected_mass, abs=1e-6)
+        assert rnd.integrate(v["rnd_pdf"], v["K_grid"]) == pytest.approx(1)
+        if v["mode"] == "essvi":
+            assert v["rnd_cdf"][-1] - v["rnd_cdf"][0] == pytest.approx(expected_mass)
+
+
 def test_malz_flat_wings_and_guards():
     samples = [{'strike': k, 'iv': iv} for k, iv in [(85, .29), (95, .23), (100, .22), (110, .24)]]
     assert rnd.flat_spline(samples)([50, 130]) == pytest.approx([.29, .24])

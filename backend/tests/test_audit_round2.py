@@ -26,7 +26,8 @@ def _smile(rr25, expiry=TODAY.isoformat(), dte=0):
 
 
 def _iv_up(ts):
-    return lambda t: [{"ts": ts - 600, "atm_0dte": 0.30}, {"ts": ts - 60, "atm_0dte": 0.33}]
+    return lambda t: [{"ts": ts - 600, "atm_0dte": 0.30, "source": "surface"},
+                      {"ts": ts - 60, "atm_0dte": 0.33, "source": "surface"}]
 
 
 BUY = [{"right": "C", "side": "at_ask", "premium_usd": 1e5}]                     # 主动买占比 100%
@@ -88,18 +89,23 @@ def test_spot_change_uses_same_window_as_iv():
     assert out["inputs"]["d_spot"] == pytest.approx(-1.0) and out["spot_iv_up"] is False
 
 
-def test_iv_change_never_crosses_tenor():
+def test_iv_change_never_crosses_expiry_or_source():
     ts = NOW.timestamp()
     s = _micro()
-    s.iv_hist_fn = lambda t: [{"ts": ts - 600, "atm_0dte": 0.30, "atm_ref": 0.20, "atm_ref_label": "30d"},
-                              {"ts": ts - 60, "atm_0dte": None, "atm_ref": 0.21, "atm_ref_label": "30d"}]
-    assert s._atm_iv_change("AAPL", ts - 720, ts) == pytest.approx(0.01)      # 0DTE 只 1 点 → 整窗改用同 label 参考
-    s.iv_hist_fn = lambda t: [{"ts": ts - 600, "atm_ref": 0.20, "atm_ref_label": "nearest:2026-12-18"},
-                              {"ts": ts - 60, "atm_ref": 0.30, "atm_ref_label": "30d"}]
-    assert s._atm_iv_change("AAPL", ts - 720, ts) is None                      # label 切换不求差
+    expiry = "2026-12-18"
+    points = [
+        {"ts": ts - 600, "source": "surface", "atm_0dte": .30, "atm_ref": .20, "atm_ref_label": f"nearest:{expiry}"},
+        {"ts": ts - 300, "source": "chain", "atm_0dte": .32, "atm_ref": .29, "atm_ref_label": f"nearest:{expiry}"},
+        {"ts": ts - 60, "source": "surface", "atm_ref": .21, "atm_ref_label": f"nearest:{expiry}"},
+        {"ts": ts, "source": "surface", "atm_ref": .40, "atm_ref_label": "30d"},
+    ]
+    s.iv_hist_fn = lambda t: points
+    assert s._atm_iv_change("AAPL", ts - 720, ts, expiry) == pytest.approx(.01)
+    assert s._atm_iv_change("AAPL", ts - 720, ts, TODAY.isoformat()) is None
+    points[2]["source"] = "other"
+    assert s._atm_iv_change("AAPL", ts - 720, ts, expiry) is None
 
 
-# ---------------- P1-07：破墙路径接线 ----------------
 def _wall_frame(spot_mult=1.0, vol_boost=False):
     chain, _ = make_chain(NOW, [TODAY], S=700.0)
     chain.oi = np.where(chain.is_call, chain.oi * 3.0, chain.oi)
@@ -183,30 +189,56 @@ def test_surface_view_expiry_returns_only_same_expiry_levels():
 
 
 # ---------------- P1-05：尾盘冻结 ----------------
-def test_tick_freezes_in_last_five_minutes():
+@pytest.mark.parametrize(
+    "ticker, day, close_hour",
+    [("SPY", date(2026, 12, 15), 16), ("SPX", date(2026, 12, 15), 16), ("SPXW", date(2026, 11, 27), 13)],
+)
+def test_tick_freezes_in_last_five_minutes(ticker, day, close_hour):
     import time
-    late = datetime(2026, 12, 15, 15, 57, tzinfo=ET)                  # 距 16:00 收盘 3 分钟
+    close = datetime(day.year, day.month, day.day, close_hour, tzinfo=ET)
+    late, snapshot = close - timedelta(minutes=3), close - timedelta(minutes=6)
     v = _vol_svc(late)
+    v.tickers = [ticker]
+    v._sess = {ticker: 390 if ticker == "SPY" else 405}
     v.s = types.SimpleNamespace(STREAM_OPTION_QUOTES_ENABLED=False)
     v._drain_trades = lambda: None
     v._micro_tick = lambda t: None
-    good = {"view": _view(datetime(2026, 12, 15, 15, 54, tzinfo=ET)), "res": None,
-            "at": datetime(2026, 12, 15, 15, 54, tzinfo=ET), "mono": time.monotonic(), "live": True}
-    v._cur = {"SPY": good}
+    good = {"view": _view(snapshot), "res": None, "at": snapshot, "mono": time.monotonic(), "live": True}
+    v._cur = {ticker: good}
     calls = []
     v._calibrate = lambda *a, **k: calls.append(a) or good
-    v._frames = {"SPY": (None, 700.0, late, "test")}
+    v._frames = {ticker: (None, 700.0, late, "test")}
     v.tick()
-    assert calls == [] and v._cur["SPY"] is good                       # 冻结在 15:54 的最后有效帧
-    out = v.surface_view("SPY")
+    assert calls == [] and v._cur[ticker] is good
+    out = v.surface_view(ticker)
     assert out["frozen"] is True and out["frozen_at"] == good["view"]["at"]
-    early = datetime(2026, 12, 15, 15, 50, tzinfo=ET)
-    v._frames = {"SPY": (None, 700.0, early, "test")}
+    v._frames = {ticker: (None, 700.0, close, "test")}
+    v.tick()
+    assert calls == [] and v._cur[ticker] is good
+    early = close - timedelta(minutes=10)
+    v._frames = {ticker: (None, 700.0, early, "test")}
     v.rnd = types.SimpleNamespace(update=lambda *a: None)
     v.hub = types.SimpleNamespace(publish_threadsafe=lambda *a: None)
-    v._saved = {"SPY": time.monotonic()}
+    v._saved = {ticker: time.monotonic()}
     v.tick()
     assert len(calls) == 1                                             # 收盘前 10 分钟仍正常重算
+
+
+def test_live_tilt_uses_only_trades_in_causal_window():
+    import time
+    v = _vol_svc()
+    t, at = "SPY", NOW.timestamp()
+    v._cur = {t: {"view": _view(), "res": {}, "mono": time.monotonic(), "live": True}}
+    v._smooth, v._micro = {}, {}
+    v._saved = {"m" + t: time.monotonic()}
+    v.hub = types.SimpleNamespace(publish_threadsafe=lambda *a: None)
+    v._load = lambda _: None
+    v._micro_path = lambda *_: None
+    v._trades = {t: [(ts, TODAY.isoformat(), {}) for ts in (at + 1, at - 30, at - 29, at)]}
+    seen = []
+    v.factors = lambda *args, trades: seen.extend(row[0] for row in trades) or {}
+    v._micro_tick(t)
+    assert seen == [at - 29, at]
 
 
 # ---------------- P1-06：交叉报价回退 ----------------

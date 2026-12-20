@@ -240,23 +240,28 @@ class MicroService:
         return {"ts": float(f["ts"]), "net": float(g.sum()), "nodes": [ks[i] for i in np.argsort(-np.abs(g))[:3]],
                 "call_wall": cw, "put_wall": pw}
 
-    def _atm_iv_change(self, t: str, t0: float, t1: float) -> float | None:
-        """窗口 [t0,t1] 内本地 ATM IV 序列（analytics._iv_hist，优先 0DTE，否则近月/30d 参考）的末值-首值；不足两点 → None。"""
+    def _atm_iv_change(self, t: str, t0: float, t1: float, expiry: str | None) -> float | None:
+        if expiry is None:
+            return None
         try:
             hist = list(self.iv_hist_fn(t)) if self.iv_hist_fn else []
         except Exception:  # noqa: BLE001
             return None
-        win = [p for p in hist if t0 <= p["ts"] <= t1]
-        # 禁止跨 tenor 求差：整窗只用同一口径（0DTE 足够则只用 0DTE，否则只用同一 atm_ref_label 的参考 IV）
-        for key in ("atm_0dte", "atm_ref"):
-            pts = sorted((p["ts"], p.get(key), p.get("atm_ref_label") if key == "atm_ref" else None) for p in win
-                         if p.get(key) and p[key] > 0)
-            if key == "atm_ref" and pts:
-                lab = pts[-1][2]
-                pts = [x for x in pts if x[2] == lab]
-            if len(pts) >= 2 and pts[-1][0] - pts[0][0] >= 60:
-                return float(pts[-1][1] - pts[0][1])
-        return None
+        is_today = expiry == datetime.fromtimestamp(t1, ET).date().isoformat()
+        key = "atm_0dte" if is_today else "atm_ref"
+        points = sorted(
+            (p for p in hist if t0 <= p["ts"] <= t1 and p.get("source")
+             and (is_today or p.get("atm_ref_label") == f"nearest:{expiry}")
+             and np.isfinite(p.get(key) or 0) and (p.get(key) or 0) > 0),
+            key=lambda p: p["ts"],
+        )
+        if not points:
+            return None
+        last = points[-1]
+        first = next(p for p in points if p["source"] == last["source"])
+        if last["ts"] - first["ts"] < 60:
+            return None
+        return float(last[key] - first[key])
 
     def _call_rich_state(self, t: str, live: bool) -> dict:
         """同标的、同期限（最近到期）微笑的 Call 偏贵判定；缺微笑证据 → call_rich=None（分裂器不可用）。"""
@@ -310,8 +315,8 @@ class MicroService:
         t0 = ts1 - PULSE_LOOKBACK_S
         win = [g for g in gens if t0 <= g.get("ts", ts1) <= ts1]
         d_spot = (win[-1]["spot"] - win[0]["spot"]) if len(win) >= 2 else None
-        d_iv = self._atm_iv_change(t, t0, ts1)
         rich = self._call_rich_state(t, live)
+        d_iv = self._atm_iv_change(t, t0, ts1, rich.get("expiry"))
         wb = self._wall_break_inputs(t, rich.get("expiry")) if rich["call_rich"] else {"spot": None, "call_wall": None,
                                                                                        "volume_gt_oi_wall_flow": False}
         try:

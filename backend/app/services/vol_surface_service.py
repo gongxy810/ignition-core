@@ -116,16 +116,20 @@ class VolSurfaceService:
     def session(self, t: str) -> int:
         return self._sess.get(t, 390)
 
+    def _remaining(self, t: str, at: datetime) -> float:
+        return vs.today_left(at, self.session(t), pm_0dte=t.upper() in {"SPX", "SPXW"})
+
     def _ctx(self, t: str) -> vs.Ctx:
         return vs.Ctx(session=self.session(t), american=t not in self.european, curve=self.curve, dividends=self.divs.get(t, []),
-                      cash_usd=self.s.OCC_CASH_DIV_USD, special_usd=self.s.OCC_SPECIAL_DIV_USD, q_ema=self._q_ema.get(t, {}))
+                      cash_usd=self.s.OCC_CASH_DIV_USD, special_usd=self.s.OCC_SPECIAL_DIV_USD, q_ema=self._q_ema.get(t, {}),
+                      pm_0dte=t.upper() in {"SPX", "SPXW"})
 
     def _events(self, t: str) -> list[vs.Event]:
         return sorted([*self.events.get("*", []), *self.events.get(t, [])], key=lambda e: e.effective)
 
     def in_session(self, t: str, now: datetime) -> bool:
         n = now.astimezone(ET)
-        return is_trading_day(n.date()) and n.time() >= dtime(9, 30) and vs.today_left(n, self.session(t)) > 0
+        return is_trading_day(n.date()) and n.time() >= dtime(9, 30) and self._remaining(t, n) > 0
 
     @staticmethod
     def _load(p: Path):
@@ -238,7 +242,7 @@ class VolSurfaceService:
             ret, df = option_chain(ctx, sdk.RET_OK, code, e)
             if ret != sdk.RET_OK:
                 raise RuntimeError(f"合约表 {t} {e}: {df}")
-            tau = vs.tau_eff(date.fromisoformat(e[:10]), now, self.session(t))
+            tau = vs.tau_eff(date.fromisoformat(e[:10]), now, self.session(t), pm_0dte=t.upper() in {"SPX", "SPXW"})
             keep = set(pick_strikes([float(x) for x in df["strike_price"]], S, min(max(1.5 * math.sqrt(tau), 0.03), 0.35)))
             codes += [c for c, k in zip(df["code"], df["strike_price"]) if float(k) in keep]
         self._book[t] = {"day": key, "spot": S, "codes": codes, "rows": {c: v for c, v in (bk or {}).get("rows", {}).items() if c in set(codes)}, "at": -1e9}
@@ -278,12 +282,12 @@ class VolSurfaceService:
             ctx.q_ema = {}  # 当下的借券率不能回填历史
             res = vs.calibrate_replay(chain, spot, at, ctx)
         ses = self.session(t)
-        m_rem = vs.today_left(at, ses)
+        m_rem = self._remaining(t, at)
         today = at.astimezone(ET).date()
         head = {"ticker": t, "status": res["status"], "at": at.isoformat(), "day": today.isoformat(), "spot": spot, "source": source,
                 "american": t not in self.european, "skipped": res["skipped"],
                 "clock": {"session": ses, "m_year": 252 * ses, "m_rem": m_rem, "late": 0 < m_rem < vs.TAIL_MIN}, "notes": self._notes(t)}
-        view = {**head, "degraded_mode": res.get("degraded_mode", False), "degraded_reason": res.get("degraded_reason"), "slices": [], "term": None, "arb": None, "cone_iv": {}}
+        view = {**head, "degraded_mode": res.get("degraded_mode", False), "degraded_reason": res.get("degraded_reason"), "slices": [], "term": None, "arb": res.get("arb"), "cone_iv": {}}
         if res["status"] == "ok":
             for s, g in zip(res["slices"], res["raw"]):
                 s["svi_raw"] = self._raw(t, s["expiry"], g) if live else None
@@ -343,7 +347,7 @@ class VolSurfaceService:
                 continue
             # 3.txt §2.2：距收盘 < 5 分钟 → 冻结在最后有效 snapshot_at（价格、Spot、tau、输出时刻同一帧），不再重算
             old = self._cur.get(t)
-            if (vs.today_left(at.astimezone(ET), self.session(t)) < vs.FREEZE_MIN and old is not None
+            if (self._remaining(t, at) < vs.FREEZE_MIN and old is not None
                     and old["view"].get("status") == "ok" and old["at"].astimezone(ET).date() == at.astimezone(ET).date()):
                 continue
             try:
@@ -398,7 +402,10 @@ class VolSurfaceService:
         if cur is None or not cur["live"] or cur["view"]["status"] != "ok" or time.monotonic() - cur["mono"] > FRESH_S or not self.in_session(t, now):
             return
         sm = self._smooth.setdefault(t, {})
-        pt = {k: sm.setdefault(k, vs.Smoother()).push(now.timestamp(), v) for k, v in self.factors(t, cur["res"], cur["view"]).items()}
+        asof = now.timestamp()
+        trades = [row for row in self._trades.get(t, ()) if asof - vs.TXN_WINDOW_S < row[0] <= asof]
+        pt = {k: sm.setdefault(k, vs.Smoother()).push(asof, v)
+              for k, v in self.factors(t, cur["res"], cur["view"], trades=trades).items()}
         day = now.astimezone(ET).date().isoformat()
         label = (wall(now.astimezone(ET)) // 60 + 1) * 60
         with self._lock:
@@ -612,7 +619,7 @@ class VolSurfaceService:
         if cur is None:
             return {"ticker": t, "status": "warming", "detail": "等待期权链快照"}
         now = self.now_fn()
-        frozen = not self.in_session(t, now) or vs.today_left(now.astimezone(ET), self.session(t)) < vs.FREEZE_MIN
+        frozen = not self.in_session(t, now) or self._remaining(t, now) < vs.FREEZE_MIN
         v = {**cur["view"], "live": cur["live"] and self.in_session(t, now) and time.monotonic() - cur["mono"] <= FRESH_S,
              "frozen": frozen, "frozen_at": cur["view"].get("at") if frozen else None}
         return self._lock_expiry(t, v, expiry, live=True) if expiry else v

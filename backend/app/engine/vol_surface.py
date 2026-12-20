@@ -19,7 +19,7 @@ from scipy.optimize import minimize
 from scipy.special import ndtr
 
 from app.engine import surface as sf
-from app.engine.clock import _calendar, is_trading_day
+from app.engine.clock import _calendar, is_trading_day, pm_close_remaining
 from app.engine.exposures import Chain
 from app.timeutil import ET
 
@@ -61,7 +61,9 @@ def day_minutes(d: date, session: int) -> float:
     return float(min((c.hour - 9) * 60 + c.minute - 30, 390) + session - 390)
 
 
-def today_left(now: datetime, session: int) -> float:
+def today_left(now: datetime, session: int, *, pm_0dte: bool = False) -> float:
+    if pm_0dte:
+        return pm_close_remaining(now)
     n = now.astimezone(ET)
     tot = day_minutes(n.date(), session)
     if tot <= 0:
@@ -90,10 +92,11 @@ def tau_0dte(m_rem: float, session: int) -> float:
     return max(m_rem, 1.0) / (252.0 * session)
 
 
-def tau_eff(expiry: date, now: datetime, session: int) -> float:
+def tau_eff(expiry: date, now: datetime, session: int, *, pm_0dte: bool = False) -> float:
     today = now.astimezone(ET).date()
     if expiry <= today:
-        return tau_0dte(today_left(now, session) if expiry == today else 0.0, session)
+        remaining = today_left(now, session, pm_0dte=pm_0dte) if expiry == today else 0.0
+        return 0.0 if pm_0dte and remaining <= 0.0 else tau_0dte(remaining, session)
     return ((1.0 - F_ON) * minutes_total(expiry, now, session) / session + F_ON * overnights(expiry, now)) / 252.0
 
 
@@ -173,6 +176,7 @@ def iv_european(price, F, K, tau: float, is_call, r: float) -> np.ndarray:
     low = df * np.where(call, np.maximum(F - K, 0), np.maximum(K - F, 0))
     ok = np.isfinite(price) & (price > low + 1e-12) & (price < df * np.where(call, F, K))
     lo, hi = np.full(K.shape, IV_LO), np.full(K.shape, IV_HI)
+    ok &= sf.b76_price(F, K, tau, lo, call, r) <= price
     ok &= sf.b76_price(F, K, tau, hi, call, r) >= price
     for _ in range(48):
         m = 0.5 * (lo + hi)
@@ -318,7 +322,9 @@ def implied_forward(K, mC, mP, sC, sP, S: float, s_esc: float, tau: float, r: fl
         k, y = K[m], mC[m] - mP[m]
         w = np.exp(-PAIR_DECAY * lnm[m]) / (sC[m] + sP[m] + PAIR_EPS) ** 2
         F = float(np.sum(w * (k + math.exp(r * tau) * y)) / np.sum(w))
-        q = r - math.log(F / s_esc) / tau if F > 0 else None
+        if not math.isfinite(F) or F <= 0:
+            return {"status": "invalid_forward", "pairs": n, "F": None, "q_htb": None, "r2": None, "shrunk": False}
+        q = r - math.log(F / s_esc) / tau
         if n >= MIN_PAIRS:
             A = np.vstack([np.ones_like(k), k]).T
             coef, *_ = np.linalg.lstsq(A, y, rcond=None)
@@ -343,6 +349,7 @@ class Ctx:
     cash_usd: float = 12.50
     special_usd: float | None = 12.50
     q_ema: dict = field(default_factory=dict)   # 到期日 → q_HTB 历史 EMA
+    pm_0dte: bool = False
 
 
 def vendor_iv_filter(ks, ivs, cand, F: float, tau: float) -> np.ndarray:
@@ -418,9 +425,9 @@ def build_slice(chain: Chain, expiry: date, S: float, now: datetime, ctx: Ctx) -
     m = np.array([e == expiry for e in chain.expiry], bool)
     today = now.astimezone(ET).date()
     dte = (expiry - today).days
-    tau, r = tau_eff(expiry, now, ctx.session), rate_at(ctx.curve, dte)
+    tau, r = tau_eff(expiry, now, ctx.session, pm_0dte=ctx.pm_0dte), rate_at(ctx.curve, dte)
     base = {"expiry": expiry.isoformat(), "dte": dte, "tau": tau, "r": r, "spot": S}
-    if not m.any() or (expiry == today and today_left(now, ctx.session) <= 0):
+    if not m.any() or (expiry == today and today_left(now, ctx.session, pm_0dte=ctx.pm_0dte) <= 0):
         return {**base, "status": "unavailable", "detail": "无报价或已结算"}
     K, call, bid, ask = chain.strike[m], chain.is_call[m].astype(bool), chain.bid[m], chain.ask[m]
     mid = 0.5 * (bid + ask)
@@ -439,6 +446,8 @@ def build_slice(chain: Chain, expiry: date, S: float, now: datetime, ctx: Ctx) -
     jc, jp = ic[both], ip[both]
     fw = implied_forward(strikes[both], mid[jc], mid[jp], (ask - bid)[jc], (ask - bid)[jp], S, s_esc, tau, r, ctx.q_ema.get(expiry.isoformat()))
     out = {**base, "forward": fw, "escrow": esc, "dropped": dropped}
+    if fw["status"] == "invalid_forward":
+        return {**out, "status": "invalid_forward", "detail": "隐含远期非有限或非正"}
     if fw["status"] != "ok":
         return {**out, "status": "insufficient_sample", "detail": "近平值有效配对不足 3 组，且没有历史借券率"}
     F, q = fw["F"], fw["q_htb"]
@@ -596,10 +605,10 @@ def calibrate_replay(chain: Chain, S: float, now: datetime, ctx: Ctx) -> dict:
     built = []
     if math.isfinite(S) and S > 0:
         for e in sorted({d for d in chain.expiry if d >= today}):
-            if e == today and today_left(now, ctx.session) <= 0:
+            if e == today and today_left(now, ctx.session, pm_0dte=ctx.pm_0dte) <= 0:
                 continue
             sl = build_slice(chain, e, S, now, ctx)
-            if sl["status"] != "ok":
+            if sl["status"] not in ("ok", "invalid_forward"):
                 sl = _historical_slice(chain, e, S, now, ctx, sl) or sl
             built.append(sl)
     result = _fit_slices(built, S, False)
@@ -671,8 +680,13 @@ def _fit_slices(built: list[dict], S: float, raw_svi: bool) -> dict:
     good = [s for s in built if s["status"] == "ok"]
     bad = [{k: s.get(k) for k in ("expiry", "dte", "tau", "status", "detail", "forward", "dropped", "F", "r", "observations", "degraded_mode", "degraded_reason")} for s in built if s["status"] != "ok"]
     if not good:
-        return {"status": "insufficient_sample", "spot": S, "slices": [], "skipped": bad, "params": [], "raw": []}
+        status = "invalid_forward" if any(s["status"] == "invalid_forward" for s in bad) else "insufficient_sample"
+        return {"status": status, "spot": S, "slices": [], "skipped": bad, "params": [], "raw": []}
     params = fit_surface(good)
+    arb = arb_report(params, good)
+    if not arb["ok"]:
+        return {"status": "unavailable", "spot": S, "slices": [], "skipped": bad,
+                "params": [], "raw": [], "arb": arb}
     out = []
     for s, p in zip(good, params):
         fit = np.sqrt(np.maximum(sf.essvi_w(s["k"], p["theta"], p["rho"], p["psi"]), 0) / s["tau"])
@@ -683,7 +697,7 @@ def _fit_slices(built: list[dict], S: float, raw_svi: bool) -> dict:
                     "svi_raw": sf.fit_raw_svi(s["k"], s["w_mkt"], s["vega"]) if raw_svi else None,
                     "observations": [{"strike": float(x), "iv": float(y)} for x, y in zip(s["strike"], s["iv"])],
                     "quotes": s["quotes"], "skew": metrics(p), "liquidity": s["liquidity"], "shear": shear(s, p)})
-    return {"status": "ok", "spot": S, "slices": out, "skipped": bad, "params": params, "raw": good, "arb": arb_report(params, good)}
+    return {"status": "ok", "spot": S, "slices": out, "skipped": bad, "params": params, "raw": good, "arb": arb}
 
 
 def metrics(p: dict) -> dict:
@@ -848,7 +862,10 @@ def parse_events(txt: str) -> dict[str, list[Event]]:
 
 
 def sigma_event(term: float, base: float, dte: float, n: int = 1) -> float | None:
-    return None if dte < n or n <= 0 else math.sqrt(max(0.0, (term ** 2 * dte - base ** 2 * (dte - n)) / n))
+    if dte < n or n <= 0:
+        return None
+    variance = (term ** 2 * dte - base ** 2 * (dte - n)) / n
+    return math.sqrt(variance) if math.isfinite(variance) and variance >= 0 else None
 
 
 def event_move(sig: float) -> float:
@@ -888,9 +905,10 @@ def event_block(slices: list[dict], ev: Event | None, now: datetime, hist_move: 
         cands.append(v(pre[-1]))
         src.append(f"事件前 {pre[-1]['expiry']}")
     if len(post) >= 2:
-        f = (v(post[1]) * post[1]["tau"] - v(post[0]) * post[0]["tau"]) / (post[1]["tau"] - post[0]["tau"])
-        if f > 0:
-            cands.append(f)
+        a, b = post[:2]
+        f = sf.forward_iv(a["skew"]["atm_iv"], a["tau"], b["skew"]["atm_iv"], b["tau"])
+        if f is not None and f > 0:
+            cands.append(f ** 2)
             src.append(f"{post[0]['expiry']} → {post[1]['expiry']} 远期")
     d0 = post[0]["tau"] * 252
     t0 = post[0]["skew"]["atm_iv"]
@@ -902,6 +920,8 @@ def event_block(slices: list[dict], ev: Event | None, now: datetime, hist_move: 
         se = sigma_event(t0, base, d0)
     else:
         return {**head, "status": "unavailable", "detail": "没有不含事件的相邻期限，无法分离基础波动率"}
+    if se is None or base is None:
+        return {**head, "status": "unavailable", "detail": "事件方差与基础方差不相容"}
     rows = [{"expiry": s["expiry"], "dte": s["tau"] * 252, "tau": s["tau"], "iv": s["skew"]["atm_iv"], "base_iv": sigma_base(s["skew"]["atm_iv"], se, s["tau"] * 252)}
             for s in post]
     return {**head, "status": "ok", "sigma_base": base, "sigma_event": se, "move_pct": event_move(se) * 100, "base_from": src, "by_expiry": rows}

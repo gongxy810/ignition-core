@@ -356,8 +356,10 @@ def shear(strikes: np.ndarray, iv_raw: np.ndarray, atm: float) -> float | None:
 
 def forward_iv(s1: float, t1: float, s2: float, t2: float) -> float | None:
     """图 229。根号内为负 → None（calendar_violation）。"""
+    if not np.isfinite([s1, t1, s2, t2]).all() or min(s1, s2, t1) < 0 or t2 <= t1:
+        return None
     v = (s2 * s2 * t2 - s1 * s1 * t1) / (t2 - t1)
-    return float(np.sqrt(v)) if v >= 0 and t2 > t1 else None
+    return float(np.sqrt(v)) if np.isfinite(v) and v >= 0 else None
 
 
 def event_vol(sig_term: float, sig_base: float, dte: int, n_event: int = 1) -> dict:

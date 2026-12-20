@@ -37,17 +37,23 @@ def _normalize(grid, pdf):
     mass = float(integrate(pdf, grid))
     if not math.isfinite(mass) or mass <= 1e-12:
         raise ValueError('网格内概率质量不足')
-    return pdf / mass
+    return pdf / mass, mass
 
 
 def compute_closed_form_rnd(K_grid, F_imp: float, theta: float, rho: float, psi: float):
+    pdf, cdf, _ = _closed_form_rnd(K_grid, F_imp, theta, rho, psi)
+    return pdf, cdf
+
+
+def _closed_form_rnd(K_grid, F_imp: float, theta: float, rho: float, psi: float):
     K = np.asarray(K_grid, float)
     if K.ndim != 1 or len(K) < 2 or not (np.isfinite(K).all() and K[0] > 0 and np.all(np.diff(K) > 0) and F_imp > 0):
         raise ValueError('无效的行权价网格或远期')
     pdf, cdf = _analytic(K, F_imp, theta, rho, psi)
     if not np.isfinite(cdf).all() or np.any(np.diff(cdf) < -1e-7):
         raise ValueError('解析累积概率不单调')
-    return _normalize(K, pdf), np.maximum.accumulate(cdf)
+    pdf, mass = _normalize(K, pdf)
+    return pdf, np.maximum.accumulate(cdf), mass
 
 
 def flat_spline(samples):
@@ -81,9 +87,9 @@ def malz(grid, F, tau, r, samples):
             break
         h *= 2
     removed = float(integrate(np.maximum(-pdf, 0), grid))
-    pdf = _normalize(grid, np.maximum(pdf, 0))
+    pdf, mass = _normalize(grid, np.maximum(pdf, 0))
     cdf = cumulative_trapezoid(pdf, grid, initial=0)
-    return pdf, np.clip(cdf, 0, 1), {'step': h, 'negative_mass_removed': removed}
+    return pdf, np.clip(cdf, 0, 1), {'step': h, 'negative_mass_removed': removed, 'grid_mass': mass}
 
 
 def distribution(s: dict, spot: float, *, n=1000, low=0.25, high=2.50, left=-0.10, right=0.10) -> dict:
@@ -101,7 +107,7 @@ def distribution(s: dict, spot: float, *, n=1000, low=0.25, high=2.50, left=-0.1
         if not isinstance(params, dict) or not params.get('success', True):
             raise ValueError('eSSVI 求解未收敛')
         args = [float(params[k]) for k in ('theta', 'rho', 'psi')]
-        pdf, cdf = compute_closed_form_rnd(K, F, *args)
+        pdf, cdf, grid_mass = _closed_form_rnd(K, F, *args)
         mode = 'essvi'
         def prob(k):
             return float(_analytic(np.asarray(k), F, *args)[1])
@@ -112,6 +118,7 @@ def distribution(s: dict, spot: float, *, n=1000, low=0.25, high=2.50, left=-0.1
         except (ValueError, TypeError, OverflowError, FloatingPointError) as err:
             return {**unavailable, 'detail': f'无可用解析曲面，样条降级失败：{err}'}
         meta['reason'] = str(exc) if isinstance(exc, ValueError) else '缺少 eSSVI 参数'
+        grid_mass = meta['grid_mass']
         def prob(k):
             return float(np.interp(k, K, cdf)) if K[0] <= k <= K[-1] else None
     mean = float(integrate(K * pdf, K))
@@ -132,5 +139,6 @@ def distribution(s: dict, spot: float, *, n=1000, low=0.25, high=2.50, left=-0.1
     return {'status': 'ok', 'mode': mode, 'meta': meta, 'degraded_mode': mode == 'malz' or bool(s.get('degraded_mode')),
             'model_forward': bool(s.get('degraded_mode')), 'expiry': s.get('expiry'), 'spot': spot, 'F': F, 'tau': tau, 'r': r,
             'K_grid': K.tolist(), 'rnd_pdf': pdf.tolist(), 'rnd_cdf': cdf.tolist(), 'benchmark': benchmark.tolist(),
+            'grid_mass': grid_mass,
             'moments': m, 'tails': {'left': left, 'right': right, 'left_k': lk, 'right_k': rk, 'p_left': prob(lk),
                                     'p_right': None if pr is None else 1 - pr, 'p_left_10': prob(0.90 * spot)}}

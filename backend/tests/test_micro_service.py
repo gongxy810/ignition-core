@@ -118,12 +118,14 @@ def test_call_split_uses_local_atm_iv_history():
     r0 = s._call_split(rows, gens, "AAPL", ts)
     assert r0["iv_unavailable"] is True and r0["spot_iv_up"] is False
     # IV 上行 + 价涨 + 主动买占比 → CALL_SQUEEZE_BULL
-    s.iv_hist_fn = lambda t: [{"ts": ts - 600, "atm_0dte": 0.30}, {"ts": ts - 60, "atm_0dte": 0.33}]
+    s.iv_hist_fn = lambda t: [{"ts": ts - 600, "atm_ref": 0.30, "source": "surface", "atm_ref_label": "nearest:2026-12-18"},
+                              {"ts": ts - 60, "atm_ref": 0.33, "source": "surface", "atm_ref_label": "nearest:2026-12-18"}]
     r1 = s._call_split(rows, gens, "AAPL", ts)
     assert r1["iv_unavailable"] is False and r1["spot_iv_up"] is True and r1["state"] == "CALL_SQUEEZE_BULL"
     assert r1["inputs"]["d_atm_iv"] == pytest.approx(0.03)
     # IV 下行 → 不算 spot_iv_up → 压制
-    s.iv_hist_fn = lambda t: [{"ts": ts - 600, "atm_ref": 0.33}, {"ts": ts - 60, "atm_ref": 0.30}]
+    s.iv_hist_fn = lambda t: [{"ts": ts - 600, "atm_ref": 0.33, "source": "surface", "atm_ref_label": "nearest:2026-12-18"},
+                              {"ts": ts - 60, "atm_ref": 0.30, "source": "surface", "atm_ref_label": "nearest:2026-12-18"}]
     r2 = s._call_split(rows, gens, "AAPL", ts)
     assert r2["spot_iv_up"] is False and r2["state"] == "CALL_WALL_SUPPRESS_BEAR" and r2["iv_unavailable"] is False
 
