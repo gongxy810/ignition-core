@@ -3,6 +3,7 @@ export interface Essvi { theta: number; rho: number; psi: number; success: boole
 export interface Skew {
   atm_iv: number; rr25: number | null; bf25: number | null; iv_25c: number | null; iv_25p: number | null; tilt_call: number | null; tilt_put: number | null;
   flex: number | null; grid: Array<{ delta: number; label: string; iv: number | null; ratio: number | null }>;
+  nrr?: number | null; nbf?: number | null;
 }
 export interface Quote { strike: number; cb: number | null; ca: number | null; pb: number | null; pa: number | null }
 export interface RndView {
@@ -28,20 +29,30 @@ export interface Slice extends ReplayInfo {
 export interface SurfaceView extends ReplayInfo {
   ticker: string; status: string; detail?: string; at?: string; day?: string; spot?: number; source?: string; live?: boolean; american?: boolean;
   clock?: { session: number; m_rem: number; late: boolean }; slices?: Slice[];
-  term?: { tenors: Record<string, (Skew & { tau: number }) | null>; contango_60_30: number | null; forward_iv: Array<{ from: string; to: string; sigma_fwd: number | null }> } | null;
+  term?: { tenors: Record<string, ConstantTenor | null>; contango_60_30: number | null; forward_iv: Array<{ from: string; to: string; sigma_fwd: number | null }> } | null;
+  const_7d?: ConstantTenor | null; const_30d?: ConstantTenor | null; event_kinks?: EventKink[];
   arb?: { ok: boolean; by_expiry: Array<{ expiry: string; butterfly_min: number; calendar_min: number | null; iv_inverted: boolean; theta_repaired: boolean }> } | null;
   atm_0dte?: { mode: string | null; value: number | null }; notes?: string[]; skipped?: Array<{ expiry: string; detail?: string }>;
 }
+export type ConstantTenor = Skew & { tau: number };
+type CalendarEvent = { day: string; timing: string; name: string; effective: string };
+export interface EventKink {
+  from: string; to: string; iv_jump: number; fwd_ratio: number; matched_event: CalendarEvent | null;
+}
 export interface ConeWin { yz: number | null; gk: number | null; samples: number; status: string; cone: { min: number; p25: number; median: number; p75: number; max: number } | null }
 export interface EventBlock {
-  status: string; detail?: string; event?: { day: string; timing: string; name: string; effective: string }; sigma_base?: number | null; sigma_event?: number | null;
+  status: string; detail?: string; event?: CalendarEvent; sigma_base?: number | null; sigma_event?: number | null;
   move_pct?: number; base_from?: string[]; by_expiry?: Array<{ expiry: string; dte: number; iv: number; base_iv: number | null }>;
 }
 export interface ConeView extends ReplayInfo {
   pending_surface?: boolean; sample_status?: string;
   ticker: string; status: string; detail?: string; day?: string; asof?: string; days?: number; daily_source?: string; windows?: Record<string, ConeWin>;
   atm?: Record<string, number | null>; event?: EventBlock; ex_event_rv?: Record<string, number | null> | null;
-  vrp?: { overnight: number | null; overnight_ex: number | null; intraday: number | null; atm_30d: number | null; yz_20d: number | null; atm_0dte: { mode: string | null; value: number | null }; gk_intraday: number | null };
+  vrp?: {
+    overnight: number | null; overnight_ex: number | null; intraday: number | null; atm_30d: number | null; yz_20d: number | null;
+    atm_0dte: { mode: string | null; value: number | null }; gk_intraday: number | null;
+    rv_5m?: number | null; bpv_5m?: number | null; jump_5m?: number | null; vrp_intraday_5m?: number | null; iv_rv_ratio?: number | null;
+  };
 }
 export type Factor = 'tilt_call' | 'tilt_put' | 'richness_call' | 'richness_put' | 'flex' | 'shear' | 'liq_otm_call' | 'liq_otm_put' | 'liq_itm_call' | 'liq_itm_put';
 export type Factors = Partial<Record<Factor, number | null>>;

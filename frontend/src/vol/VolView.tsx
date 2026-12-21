@@ -9,7 +9,7 @@ import { Workbench } from './Workbench';
 import { PRESETS, loadPreset, savePreset, type Preset } from './wk';
 import { Surface3D } from './Surface3D';
 import { ConeChart, MicroPane, PANES, PL, SmileChart, useSize } from './charts';
-import { TAIL_TEXT, mergeMicro, num, pct, type Axis, type ConeView, type MicroPoint, type MicroView, type SurfaceView, type Tenor } from './model';
+import { TAIL_TEXT, mergeMicro, num, pct, type Axis, type ConeView, type ConstantTenor, type EventKink, type MicroPoint, type MicroView, type SurfaceView, type Tenor } from './model';
 
 /**
  * 规格 3.1 / 3.2：单期限微笑、全局曲面、波动率锥（含事件剥离）、日内微观因子。
@@ -46,6 +46,42 @@ const Chips = <T extends string | number>({ items, value, onPick }: { items: Rea
   <div className="seg">{items.map(([k, l]) => <button key={String(k)} type="button" className={`chip sm ${value === k ? 'is-active' : ''}`} onClick={() => onPick(k)}>{l}</button>)}</div>
 );
 const KV: React.FC<{ l: string; title?: string; children: React.ReactNode }> = ({ l, title, children }) => <span title={title}><span className="dim">{l}</span> <b className="mono">{children}</b></span>;
+
+const ConstantTenors = ({ seven, thirty }: { seven?: ConstantTenor | null; thirty?: ConstantTenor | null }) => (
+  <div className="vl-tenors" aria-label="恒定期限" role="group">
+    {([['7D', seven], ['30D', thirty]] as const).map(([label, tenor]) => (
+      <div className="vl-kv" key={label}>
+        <b>{label}</b><KV l="ATM">{pct(tenor?.atm_iv, 2)}</KV>
+        <KV l="RR25">{pct(tenor?.rr25, 2, true)}</KV><KV l="BF25">{pct(tenor?.bf25, 2, true)}</KV>
+        <small className="dim">nRR {num(tenor?.nrr, 3, true)} · nBF {num(tenor?.nbf, 3, true)}</small>
+      </div>
+    ))}
+  </div>
+);
+
+const multiple = (v?: number | null) => v != null && Number.isFinite(v) ? `${num(v)}×` : '—';
+
+const KinkList = ({ kinks }: { kinks: EventKink[] }) => (
+  <ul className="vl-kinks" aria-label="事件拐点">
+    {kinks.map(({ from, to, iv_jump, fwd_ratio, matched_event }) => (
+      <li key={`${from}/${to}`}>
+        <span className="badge tone-warn">{matched_event ? matched_event.name || '排期事件' : '未排期拐点'}</span>
+        <span className="mono">{from} → {to}</span>
+        <KV l="IV 跳升">{num(iv_jump * 100, 2, true)} vol pts</KV>
+        <KV l="远期 IV / 中位 IV">{multiple(fwd_ratio)}</KV>
+        {matched_event && <small className="dim" title={`公布 ${matched_event.day} · ${matched_event.timing}`}>生效 {matched_event.effective}</small>}
+      </li>
+    ))}
+  </ul>
+);
+
+const FiveMinuteVrp = ({ vrp }: { vrp: NonNullable<ConeView['vrp']> }) => (
+  <small className="vl-kv vl-vrp-5m">
+    <KV l="5m VRP">{pct(vrp.vrp_intraday_5m, 2, true)}</KV>
+    <KV l="RV / BPV / Jump">{[vrp.rv_5m, vrp.bpv_5m, vrp.jump_5m].map(v => pct(v, 2)).join(' / ')}</KV>
+    <KV l="IV/RV">{multiple(vrp.iv_rv_ratio)}</KV>
+  </small>
+);
 
 type Timing = 'BMO' | 'DMH' | 'AMC';
 interface EvInput { day: string; timing: Timing; move: string }
@@ -117,6 +153,10 @@ const VolPage: React.FC<VolProps> = ({ ticker, replayDay }) => {
   const mismatch = !!replayDay && surf?.status === 'ok' && surf.day !== replayDay;
   const msgS = mismatch ? '该帧与所选回放日不符，未显示' : why(surf, errS, '有效报价不足，无法校准曲面'); const msgC = why(cone, errC, '没有数据'); const msgM = replayDay && micro?.status === 'ok' && micro.day !== replayDay ? '该日尚无微观样本' : why(micro, errM, '没有样本');
   const vrp = cone?.vrp; const eb = cone?.event; const term = surf?.term;
+  const seven = surf?.const_7d ?? term?.tenors['7d'];
+  const thirty = surf?.const_30d ?? term?.tenors['30d'];
+  const tenors = surf && ('const_7d' in surf || seven !== undefined) ? <ConstantTenors seven={seven} thirty={thirty} /> : null;
+  const kinks = surf?.event_kinks?.length ? <KinkList kinks={surf.event_kinks} /> : null;
   const fwd = term?.forward_iv.find((x) => x.from === cur?.expiry);
   const ph = Math.max(48, Math.floor((hM - 18) / 4));
   const tail = (m: string | null | undefined) => TAIL_TEXT[m ?? ''] ?? '无';
@@ -151,6 +191,9 @@ const VolPage: React.FC<VolProps> = ({ ticker, replayDay }) => {
         {surf?.status === 'ok' && surf.live && <span className="dim mono">{surf.at?.slice(11, 19)}</span>}
         {!!surf?.notes?.length && <span className="dim ts-note" title={surf.notes.join('\n')}>口径说明</span>}
       </div>
+      {preset !== 'classic' && (tenors || kinks || vrp) && <div className="vl-summary">
+        {tenors}{kinks}{vrp && <FiveMinuteVrp vrp={vrp} />}
+      </div>}
       {preset !== 'classic' && (
         <Workbench preset={preset} ticker={ticker} surf={surf} micro={micro?.status === 'ok' ? micro : null} slices={sl} cur={cur} tenor={tenor}
           replay={replay} cursor={cursor} setCursor={setCursor} live={!replayDay} day={replayDay ?? null} />)}
@@ -169,6 +212,7 @@ const VolPage: React.FC<VolProps> = ({ ticker, replayDay }) => {
               <KV l="60−30" title="Contango：60 天减 30 天平值隐波">{pct(term.contango_60_30, 2, true)}</KV>
               {fwd && <KV l="远期 IV" title={`${fwd.from} → ${fwd.to}`}>{pct(fwd.sigma_fwd)}</KV>}</span>}</header>
           <div className="vl-plot" ref={box3}>{msgS ? <div className="pnl-empty vl-empty">{msgS}</div> : <Surface3D slices={sl} w={w3} h={h3} selected={cur?.expiry ?? null} />}</div>
+          {(tenors || kinks) && <footer>{tenors}{kinks}</footer>}
         </section>
         <section className="vl-card">
           <header><b>波动率锥</b>
@@ -185,6 +229,7 @@ const VolPage: React.FC<VolProps> = ({ ticker, replayDay }) => {
             <KV l="日内 VRP" title={`0DTE ATM IV（${tail(vrp.atm_0dte.mode)}）− 日内 GK`}>{pct(vrp.intraday, 2, true)}</KV>
             {eb?.status === 'ok' ? <><KV l={`${eb.event?.name || '事件'} ${eb.event?.effective.slice(5)}`} title={`生效交易日 ${eb.event?.effective}\n基础波动率来源：${eb.base_from?.join('、')}`}>σ {pct(eb.sigma_event)}</KV>
               <KV l="预期跳空">±{num(eb.move_pct)}%</KV><KV l="Base IV">{pct(eb.sigma_base)}</KV></> : <span className="dim">事件：{eb?.detail ?? '—'}</span>}
+            <FiveMinuteVrp vrp={vrp} />
           </footer>}
         </section>
         <section className="vl-card">

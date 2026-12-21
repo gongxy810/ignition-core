@@ -165,6 +165,29 @@ describe('波动率页', () => {
     expect(JSON.parse(localStorage.getItem('ignition-vol-event-SPY')!)).toEqual({ day: '2026-12-17', timing: 'BMO', move: '4.5' });
   });
 
+  it('在经典 Vol 页并排显示恒定期限、拐点和新增 VRP 行', async () => {
+    const seven = { ...slice('x', 7, .20).skew, tau: .02, nrr: .105, nbf: .02 };
+    const thirty = { ...seven, atm_iv: .25, tau: .08, nrr: .084, nbf: .016 };
+    const kink = { from: '2026-12-18', to: '2026-12-25', iv_jump: .09, fwd_ratio: 1.46 };
+    mock(surface({ const_7d: seven, const_30d: thirty, event_kinks: [
+      { ...kink, matched_event: { day: '2026-12-22', effective: '2026-12-23', timing: 'AMC', name: '财报' } },
+      { ...kink, from: '2026-12-25', to: '2027-01-01', matched_event: null },
+    ] }), cone({ vrp: { ...cone().vrp!, vrp_intraday_5m: -.011, rv_5m: .21, bpv_5m: .18, jump_5m: null, iv_rv_ratio: 1.14 } }));
+    await mount();
+    const tenors = host.querySelector('[aria-label="恒定期限"]')!.textContent!;
+    for (const x of ['7D', '30D', 'ATM 20.00%', 'ATM 25.00%', 'RR25 -2.10%', 'BF25 +0.40%', 'nRR +0.105', 'nBF +0.016']) {
+      expect(tenors).toContain(x);
+    }
+    const kinks = host.querySelector('[aria-label="事件拐点"]')!.textContent!;
+    for (const x of ['2026-12-18 → 2026-12-25', '+9.00 vol pts', '1.46×', '财报', '2026-12-23', '未排期拐点']) {
+      expect(kinks).toContain(x);
+    }
+    const vrp = q('vrp').textContent!;
+    for (const x of ['隔夜 VRP +2.10%', '日内 VRP -1.00%', '5m VRP -1.10%', '21.00% / 18.00% / —', 'IV/RV 1.14×']) {
+      expect(vrp).toContain(x);
+    }
+  });
+
   it('微观因子：四个窗口、季节性区间、Invert Puts、期限与窗口切换', async () => {
     const m = mock(); await mount();
     for (const k of ['tilt', 'flex', 'shear', 'liq']) { expect(q(`micro-${k}`)).not.toBeNull(); expect(q(`micro-${k}`).querySelectorAll('[data-testid=season]').length).toBe(13); }

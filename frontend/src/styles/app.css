@@ -481,6 +481,13 @@ body.is-dragging iframe, body.is-dragging canvas { pointer-events: none; }
 .vl-card > header { flex: none; display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 10px; white-space: nowrap; overflow: hidden; border-bottom: 1px solid var(--border); }
 .vl-card > footer { flex: none; padding: 5px 10px; border-top: 1px solid var(--border); overflow: hidden; white-space: nowrap; }
 .vl-kv { display: inline-flex; gap: 12px; } .vl-kv b, .vl-status b { font-weight: 600; }
+.vl-summary { flex: none; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.vl-tenors, .vl-tenors > .vl-kv, .vl-kinks > li, .vl-vrp-5m { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
+.vl-tenors { gap: 4px 16px; }
+.vl-kinks { list-style: none; margin: 4px 0 0; padding: 0; max-height: 6em; overflow-y: auto; }
+.vl-kinks > li + li { margin-top: 4px; }
+.vl-vrp-5m { flex-basis: 100%; color: var(--fg-dim); }
+.vl-summary .vl-vrp-5m { margin-top: 4px; }
 .vl-plot { position: relative; flex: 1; min-height: 0; overflow: hidden; } .vl-plot > svg:first-child { position: absolute; left: 0; top: 0; }
 .vl-empty { position: absolute; left: 0; right: 0; top: 38%; pointer-events: none; }
 .vl-legend { position: absolute; left: 46px; top: 7px; display: flex; gap: 12px; white-space: nowrap; pointer-events: none; }
