@@ -864,6 +864,50 @@ def parse_events(txt: str) -> dict[str, list[Event]]:
     return out
 
 
+def detect_event_variance_kink(slices: list[dict], now: datetime, events: list[Event] | None = None) -> list[dict]:
+    """Detect upward IV kinks between neighboring calibrated expiries."""
+    today = now.astimezone(ET).date()
+    nodes = []
+    for sl in slices:
+        if sl.get("status", "ok") != "ok":
+            continue
+        try:
+            expiry = date.fromisoformat(sl["expiry"])
+            tau = float(sl["tau"])
+            iv = float(sl["skew"]["atm_iv"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if expiry >= today and math.isfinite(tau) and tau > 0 and 0.05 <= iv <= 1.80:
+            nodes.append((tau, expiry, iv))
+    if len(nodes) < 2:
+        return []
+
+    nodes.sort()
+    med_iv = float(np.median([iv for _, _, iv in nodes]))
+    calendar = sorted(((event.effective, event) for event in events or ()), key=lambda pair: pair[0])
+    out = []
+    for (t1, e1, iv1), (t2, e2, iv2) in zip(nodes, nodes[1:]):
+        dte = (e2 - today).days
+        if dte > 45 or e2 <= e1:
+            continue
+        iv_fwd = sf.forward_iv(iv1, t1, iv2, t2)
+        if iv_fwd is None:
+            continue
+        jump, ratio = iv2 - iv1, iv_fwd / med_iv
+        # Allow rounding at the inclusive thresholds when converting from vol points.
+        if not (jump >= 0.08 - 1e-12 or (ratio >= 1.35 - 1e-12 and jump >= 0.035 - 1e-12)):
+            continue
+        matched = next((
+            {"day": event.day.isoformat(), "timing": event.timing, "name": event.name,
+             "effective": effective.isoformat()}
+            for effective, event in calendar if e1 < effective <= e2
+        ), None)
+        out.append({"from": e1.isoformat(), "to": e2.isoformat(), "dte": dte, "iv_jump": jump,
+                    "iv_fwd": iv_fwd, "fwd_ratio": ratio, "matched_event": matched,
+                    "kind": "scheduled_kink" if matched else "unscheduled_kink"})
+    return out
+
+
 def sigma_event(term: float, base: float, dte: float, n: int = 1) -> float | None:
     if dte < n or n <= 0:
         return None

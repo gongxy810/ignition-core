@@ -279,6 +279,47 @@ def test_event_effective_day():
         vs.parse_events("SPY:2026-12-16:XX")
 
 
+def _kink_node(dte, iv):
+    return {"expiry": (NOW.date() + timedelta(days=dte)).isoformat(),
+            "tau": dte / 365, "skew": {"atm_iv": iv}}
+
+
+def test_event_kink_matches_effective_date_and_reports_forward_iv():
+    near, far = _kink_node(7, .20), _kink_node(14, .29)
+    lower = vs.Event(date.fromisoformat(near["expiry"]), "BMO", "lower boundary")
+    upper = vs.Event(date.fromisoformat(far["expiry"]) - timedelta(days=1), "AMC", "earnings")
+    kink, = vs.detect_event_variance_kink([far, near], NOW, [lower, upper])
+    assert kink["from"] == near["expiry"] and kink["to"] == far["expiry"]
+    assert kink["iv_jump"] == pytest.approx(.09)
+    assert kink["iv_fwd"] == pytest.approx(math.sqrt(2 * .29**2 - .20**2))
+    assert kink["fwd_ratio"] == pytest.approx(kink["iv_fwd"] / .245)
+    assert kink["matched_event"] == {"day": upper.day.isoformat(), "timing": "AMC",
+                                     "name": "earnings", "effective": far["expiry"]}
+    assert kink["kind"] == "scheduled_kink"
+    unmatched, = vs.detect_event_variance_kink([near, far], NOW, [lower])
+    assert unmatched["kind"] == "unscheduled_kink" and unmatched["matched_event"] is None
+
+
+def test_event_kink_filters_dirty_nodes_and_uses_full_curve_median():
+    near, far = _kink_node(7, .20), _kink_node(14, .29)
+    dirty = [_kink_node(8, .049), _kink_node(9, 1.81), _kink_node(10, float("nan")),
+             {**_kink_node(-1, .15), "tau": .001}, {**_kink_node(11, .5), "status": "unavailable"}]
+    longer = _kink_node(46, .65)
+    kink, = vs.detect_event_variance_kink([near, *dirty, far, longer], NOW)
+    assert kink["from"] == near["expiry"] and kink["to"] == far["expiry"]
+    assert kink["fwd_ratio"] == pytest.approx(kink["iv_fwd"] / .29)
+    assert vs.detect_event_variance_kink([_kink_node(7, .20), _kink_node(14, .21), _kink_node(21, .22)], NOW) == []
+
+
+def test_event_kink_ratio_rule_and_inclusive_dte():
+    near, far = _kink_node(38, .20), _kink_node(45, .235)
+    kink, = vs.detect_event_variance_kink([near, far], NOW)
+    assert kink["dte"] == 45 and kink["fwd_ratio"] >= 1.35
+    assert kink["iv_jump"] == pytest.approx(.035)
+    assert vs.detect_event_variance_kink([near, _kink_node(46, .30)], NOW) == []
+    assert vs.detect_event_variance_kink([near, {**far, "tau": near["tau"]}], NOW) == []
+
+
 def test_event_variance_both_directions():
     base, ev = 0.20, 0.90
     term = math.sqrt((base ** 2 * 4 + ev ** 2) / 5)
@@ -428,6 +469,7 @@ async def test_service_quotes_push_micro_cone_and_replay(settings):
             assert p["front"]["richness_put"] == pytest.approx(0, abs=0.03) and p["30d"]["richness_put"] is None
             v = await get("/api/vol/surface", ticker="SPY")
             assert v["live"] and v["slices"] == s["slices"]
+            assert v["event_kinks"] == s["event_kinks"] == []
             for label in ("7d", "30d"):
                 tenor = v[f"const_{label}"]
                 assert tenor == v["term"]["tenors"][label]

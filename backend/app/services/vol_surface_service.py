@@ -288,7 +288,8 @@ class VolSurfaceService:
                 "american": t not in self.european, "skipped": res["skipped"],
                 "clock": {"session": ses, "m_year": 252 * ses, "m_rem": m_rem, "late": 0 < m_rem < vs.TAIL_MIN}, "notes": self._notes(t)}
         view = {**head, "degraded_mode": res.get("degraded_mode", False), "degraded_reason": res.get("degraded_reason"),
-                "slices": [], "term": None, "const_7d": None, "const_30d": None, "arb": res.get("arb"), "cone_iv": {}}
+                "slices": [], "term": None, "const_7d": None, "const_30d": None, "arb": res.get("arb"), "cone_iv": {},
+                "event_kinks": []}
         if res["status"] == "ok":
             for s, g in zip(res["slices"], res["raw"]):
                 s["svi_raw"] = self._raw(t, s["expiry"], g) if live else None
@@ -299,7 +300,8 @@ class VolSurfaceService:
             guard = (self._guard.setdefault(t, vs.TailGuard()) if live else replay_guard or vs.TailGuard()).update(today, m_rem, atm0, atmn)
             term = vs.term_structure(res["params"], sl, at, ses)
             view.update(slices=sl, term=term, const_7d=term["tenors"]["7d"], const_30d=term["tenors"]["30d"],
-                        arb=res["arb"], cone_iv=vs.cone_iv(res["params"]), atm_0dte=guard)
+                        arb=res["arb"], cone_iv=vs.cone_iv(res["params"]), atm_0dte=guard,
+                        event_kinks=vs.detect_event_variance_kink(sl, at, self._events(t)))
             if live:
                 self._update_q(t, sl)
         self.stats["calibrations"] += 1
@@ -613,20 +615,29 @@ class VolSurfaceService:
 
     def surface_view(self, t: str, at=None, expiry: str | None = None) -> dict:
         if at is not None:
-            v = self._with_constant_tenors(t, self._at(t, at)[0])
+            v = self._with_event_kinks(t, self._with_constant_tenors(t, self._at(t, at)[0]))
             return self._lock_expiry(t, v, expiry, live=False) if expiry else v
         if t not in self.tickers:
-            return {"ticker": t, "status": "no_source", "detail": "该标的没有可用的期权链"}
+            return {"ticker": t, "status": "no_source", "detail": "该标的没有可用的期权链", "event_kinks": []}
         self._seen[t] = time.monotonic()
         cur = self._cur.get(t)
         if cur is None:
-            return {"ticker": t, "status": "warming", "detail": "等待期权链快照"}
+            return {"ticker": t, "status": "warming", "detail": "等待期权链快照", "event_kinks": []}
         now = self.now_fn()
         frozen = not self.in_session(t, now) or self._remaining(t, now) < vs.FREEZE_MIN
         v = {**cur["view"], "live": cur["live"] and self.in_session(t, now) and time.monotonic() - cur["mono"] <= FRESH_S,
              "frozen": frozen, "frozen_at": cur["view"].get("at") if frozen else None}
-        v = self._with_constant_tenors(t, v)
+        v = self._with_event_kinks(t, self._with_constant_tenors(t, v))
         return self._lock_expiry(t, v, expiry, live=True) if expiry else v
+
+    def _with_event_kinks(self, t: str, view: dict) -> dict:
+        if "event_kinks" in view:
+            return view
+        kinks = []
+        if view.get("status") == "ok" and view.get("at") and view.get("term") and len(view.get("slices") or ()) >= 2:
+            at = datetime.fromisoformat(view["at"])
+            kinks = vs.detect_event_variance_kink(view["slices"], at, self._events(t))
+        return {**view, "event_kinks": kinks}
 
     def _with_constant_tenors(self, t: str, view: dict) -> dict:
         """Derive constant tenors for saved frames written before these fields existed."""
