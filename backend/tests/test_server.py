@@ -74,7 +74,11 @@ async def test_paper_routes_use_separate_database(server):
         assert main.execute("SELECT 1 FROM sqlite_master WHERE name='signal_receipts'").fetchone() is None
 
 
-async def test_end_to_end(server):
+async def test_end_to_end(server, monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from app.sources import moomoo_source
+    monkeypatch.setattr(moomoo_source,"time",SimpleNamespace(time=lambda:datetime.fromisoformat("2026-12-11T09:31:06-05:00").timestamp()))
     addr, ctx, app = server
     assert await _wait(lambda: app.state.moomoo.state.status == "connected")
     codes, types_, push = ctx.subscribed

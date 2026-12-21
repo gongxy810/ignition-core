@@ -6,6 +6,19 @@ const bar = (time: number, close = 1) => ({ time, open: 1, high: 2, low: 0, clos
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('实时 K 线先于历史到达', () => {
+  it('rejects non-authoritative tick frames without poisoning ordering and accepts official corrections', () => {
+    const s = new TickerSeries('SPY', true);
+    const official = { time: 34260, open: 100, high: 101, low: 99, close: 100, volume: 10,
+      authoritative: true, msg_type: 'CurKline', event_ms: 100 };
+    s.applyLive(official);
+    s.applyLive({ ...official, time: 34320, low: 1, msg_type: 'Ticker', authoritative: false, event_ms: 200 });
+    s.applyLive({ ...official, low: 1, event_ms: 99 });
+    expect(s.bars[0].low).toBe(99);
+    s.applyLive({ ...official, low: 90, close: 91, event_ms: 101 });
+    expect(s.bars[0].low).toBe(90);
+    s.applyLive({ ...official, event_ms: 102 });
+    expect(s.bars[0].low).toBe(99);
+  });
   it('历史到齐前不通知图表；到齐后一次给全，且同一分钟以实时为准', async () => {
     let give: (v: unknown) => void = () => undefined;
     vi.spyOn(api, 'klineDays').mockResolvedValue(['2026-12-11']);

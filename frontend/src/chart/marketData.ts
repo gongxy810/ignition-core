@@ -71,6 +71,7 @@ export class TickerSeries {
   version = 0;
   private liveTime = -Infinity;
   private eventMs = -Infinity;
+  private diagnosticAt = -Infinity;
   private subs = new Set<Fn>();
   private loading: Promise<void> | null = null;
 
@@ -151,11 +152,23 @@ export class TickerSeries {
     const b = normalizeApiBar(raw, this.hasVolume);
     if (!b) return;
     if (b.time < this.liveTime) return;
-    if (b.time > this.liveTime) this.eventMs = -Infinity;
-    if ((raw.event_ms ?? -Infinity) < this.eventMs) return;
+    const previousEventMs = b.time > this.liveTime ? -Infinity : this.eventMs;
+    if ((raw.event_ms ?? -Infinity) < previousEventMs) return;
+    const last = this.bars[this.bars.length - 1];
+    if (last?.time === b.time) {
+      const shrink = b.low > last.low || b.high < last.high;
+      const spike = (last.low - b.low) / Math.max(last.open, last.close) > .0015;
+      if ((shrink || spike) && Date.now() - this.diagnosticAt >= 5000) {
+        this.diagnosticAt = Date.now();
+        console.warn('bar_transition', { ticker: this.ticker, source: raw.src, msg_type: raw.msg_type,
+          bar_time: raw.time, prev_ohlc: last, new_ohlc: b, volume: raw.volume,
+          recv_ts_ms: raw.recv_ts_ms ?? Date.now(), event_ts_ms: raw.event_ts_ms, stage: 'ws' });
+      }
+    }
+    if (raw.msg_type && raw.authoritative !== true) return;
+    if (last && last.time === b.time && raw.authoritative === false && (b.low > last.low || b.high < last.high)) return;
     this.liveTime = b.time;
     this.eventMs = raw.event_ms ?? -Infinity;
-    const last = this.bars[this.bars.length - 1];
     if (last && sameBar(last, b)) return;
     this.bars = upsertBars(this.bars, [b]);
     // 历史还没到：先并入、不通知。否则图表会按这一根建视窗，历史到达后仍停在一两根的放大状态

@@ -21,6 +21,7 @@ import random
 from typing import Any, Callable
 
 from app.bus import Hub
+from app.sources.bar_guard import audit_bar, valid_bar
 from app.config import Settings
 from app.sources.router import SourceState
 from app.storage.klines import KlineStore, in_kline_session, normalize_bar
@@ -71,6 +72,7 @@ class MoomooSource:
         self.live_bars = {}
         self._bar_lock = threading.Lock()
         self._quote_ts = {}
+        self._trade_ts = {}
         self.counters = {"quote": 0, "kline": 0, "ticker": 0, "reconnects": 0, "tick_outliers": 0, "stale_bars": 0,
                          "stale_ticks": 0, "old_ctx_drops": 0, "health_fails": 0, "backlog": 0, "backlog_peak": 0}
         self.reconnect_log: list[dict] = []        # 最近的重连：{at, reason}
@@ -82,7 +84,6 @@ class MoomooSource:
         self._wake = asyncio.Event()
         self._rebuild_reason = ""
         self._rebuilt_at = -1e9
-        self._pending_out: dict[str, tuple[float, float]] = {}   # 待确认的离群价：ticker → (价, ts)
         self.muted = False  # 当前数据源不是 Moomoo 时为 True：现价 / K 线推送不再写 quote/bar 话题（避免混源）
 
     # ---------------- SDK ----------------
@@ -313,7 +314,11 @@ class MoomooSource:
             t = self.code_to_ticker.get(r.get("code"))
             if not t or r.get("k_type") not in (None, "K_1M"):
                 continue
-            dt = parse_time_key(r["time_key"])
+            try:
+                dt = parse_time_key(r["time_key"])
+            except (KeyError, ValueError, TypeError):
+                self.counters["stale_bars"] += 1
+                continue
             bar = normalize_bar(t, {"time": wall(dt), "time_str": dt.strftime("%H:%M"), "open": r.get("open"),
                                     "high": r.get("high"), "low": r.get("low"), "close": r.get("close"),
                                     "volume": r.get("volume"), "price_source": "Moomoo OpenD"}, "moomoo")
@@ -322,13 +327,27 @@ class MoomooSource:
             if self._stale_bar(dt):  # 积压的旧推送：是那一分钟的半成品，晚到会盖掉补齐来的定稿
                 self.counters["stale_bars"] += 1
                 continue
-            self.last_bar_at[t] = monotonic()
             if r.get("turnover") is not None:
                 bar["turnover"] = r["turnover"]
             self.counters["kline"] += 1
-            if self.on_live is not None:
-                self.on_live(dt)
-            self._push_bar(t, bar)
+            recv_ms = round(time.time() * 1000)
+            source_stamp = r.get("update_time")
+            try:
+                source_ms = round(parse_time_key(str(source_stamp)).timestamp()*1000) if source_stamp else None
+            except (ValueError, TypeError):
+                source_ms = None
+            bar.update(msg_type="CurKline", authoritative=True, recv_ts_ms=recv_ms,
+                       event_ts_ms=source_ms, event_ms=recv_ms)
+            accepted = self._push_bar(t, bar)
+            if not accepted:
+                live = self.live_bars.get(t)
+                # A just-closed earlier minute may settle history, never the forming topic.
+                if self.muted or not valid_bar(bar) or not live or bar["time"] >= live["time"]:
+                    continue
+            else:
+                self.last_bar_at[t] = monotonic()
+                if self.on_live is not None:
+                    self.on_live(dt)
             if self.klines is not None:
                 try:  # 入库只入队；失败不得影响实时推送（推送已在上面完成）
                     self.klines.upsert(t, dt.strftime("%Y-%m-%d"), bar)
@@ -352,55 +371,28 @@ class MoomooSource:
         return dt.date() == now.date() and (now - dt).total_seconds() > STALE_TICK_S
 
     def _push_bar(self, t, bar):
+        if self.muted or not valid_bar(bar):
+            return False
         with self._bar_lock:
             last = self.live_bars.get(t)
             if last and bar["time"] < last["time"]:
-                return
+                return False
             if last and bar["time"] == last["time"]:
-                if bar.get("event_ms", 0) < last.get("event_ms", 0) and "event_ms" in bar:
-                    return
-                tick = "event_ms" in bar
-                # K_1M owns volume and the official open. Tick and quote volumes
-                # are not additive to K_1M. Preserve the newest timed close.
-                merged = dict(last if tick else bar)
-                if tick:
-                    merged.update(high=max(last["high"], bar["high"]), low=min(last["low"], bar["low"]))
-                else:
-                    # K_1M 是该分钟高低点的权威来源：以它为准，只并入最近一笔已通过过滤的 tick 价，
-                    # 让此前（过滤漏网的）脏 tick 抬高的 high / low 随官方 K 线一并修正
-                    hi, lo = bar["high"], bar["low"]
-                    if "event_ms" in last:
-                        hi, lo = max(hi, last["close"]), min(lo, last["close"])
-                    merged.update(high=hi, low=lo)
-                if not tick and (last.get("volume") or 0) > (bar.get("volume") or 0):
-                    merged["volume"] = last["volume"]  # 同一分钟成交量只增不减：迟到的旧 K_1M 快照不得回退
-                recent = bar if tick else last
-                if "event_ms" in recent:
-                    merged.update(close=recent["close"], event_ms=recent["event_ms"],
-                                  event_source=recent["event_source"])
-                bar = merged
+                if (bar.get("event_ts_ms") is not None and last.get("event_ts_ms") is not None
+                        and bar["event_ts_ms"]<last["event_ts_ms"]):
+                    audit_bar(t,last,bar,"moomoo","source_timestamp_regression")
+                    return False
+                if bar.get("event_ms", 0) < last.get("event_ms", 0):
+                    audit_bar(t, last, bar, "moomoo", "out_of_order")
+                    return False
+                if (bar.get("volume") is not None and last.get("volume") is not None
+                        and bar["volume"] < last["volume"]):
+                    audit_bar(t, last, bar, "moomoo", "volume_regression")
+                    return False
+            audit_bar(t, last, bar, "moomoo")
             self.live_bars[t] = bar
-            self.hub.publish_threadsafe(f"bar:{t}", {"type": "bar", "ticker": t, "bar": bar}, key="1m")
-
-    TICK_MAX_DEV = 0.004      # 相对当前分钟收盘价偏离 > 0.4% 视为离群（SPY 单分钟正常波动 < 0.2%）
-    TICK_CONFIRM_S = 5.0
-
-    def _plausible(self, t: str, px: float, ts: float) -> bool:
-        """脏 Tick 过滤：偏离当前分钟收盘价过大的单笔先挂起，5 秒内被第二笔相近价确认才放行。
-        （2026-12-15 15:52 SPY 一笔 697.58 脏价把 2m K 线拉出 690.68→697.58 长上影。）"""
-        ref = (self.live_bars.get(t) or {}).get("close")
-        if not ref or not math.isfinite(ref) or ref <= 0:
+            self.hub.publish_threadsafe(f"bar:{t}", {"type":"bar","ticker":t,"bar":bar}, key="1m")
             return True
-        if abs(px / ref - 1.0) <= self.TICK_MAX_DEV:
-            self._pending_out.pop(t, None)
-            return True
-        pend = self._pending_out.get(t)
-        if pend and abs(px / pend[0] - 1.0) <= self.TICK_MAX_DEV / 4 and 0 <= ts - pend[1] <= self.TICK_CONFIRM_S:
-            self._pending_out.pop(t, None)
-            return True
-        self._pending_out[t] = (px, ts)
-        self.counters["tick_outliers"] += 1
-        return False
 
     def push_price(self, t, stamp, price, source):
         if self.muted or t not in self.code_to_ticker.values() or not stamp:
@@ -414,14 +406,8 @@ class MoomooSource:
             return None
         if not math.isfinite(px) or px <= 0 or not -2 <= time.time() - ts <= 30:
             return None
-        if not self._plausible(t, px, ts):
-            return None
-        end = (wall(dt) // 60 + 1) * 60
-        if in_kline_session(t, end):
-            bar = normalize_bar(t, dict(time=end, time_str=datetime.fromtimestamp(end, timezone.utc).strftime("%H:%M"),
-                                open=px, high=px, low=px, close=px, volume=None, price_source=source), source)
-            if bar:
-                self._push_bar(t, dict(bar, event_ms=round(ts * 1000), event_source=source))
+        # Quote/Ticker prices remain available on their own channels.
+        # Only CurKline may write the canonical OHLC, without price-based delay.
         return ts
 
     def on_quote_rows(self, rows: list[dict]) -> None:
@@ -452,7 +438,21 @@ class MoomooSource:
             if self._stale_tick(r.get("time")):
                 self.counters["stale_ticks"] += 1
                 continue
-            self.push_price(t, r.get("time"), r.get("price"), "OpenD trade")
+            kind = str(r.get("type") or "UNKNOWN").upper()
+            ts = self.push_price(t, r.get("time"), r.get("price"), "OpenD trade")
+            if ts is None or ts < self._trade_ts.get(t, float("-inf")):
+                self.counters["stale_ticks"] += 1
+                continue
+            self._trade_ts[t] = ts
+            excluded = kind not in ("UNKNOWN", "AUTO_MATCH", "AUTOMATCH", "NORMAL")
+            last = self.live_bars.get(t)
+            if last and excluded and (float(r["price"]) < last["low"] or float(r["price"]) > last["high"]):
+                self.counters["tick_outliers"] += 1
+                candidate = dict(last, low=min(last["low"],float(r["price"])),
+                                 high=max(last["high"],float(r["price"])), close=float(r["price"]),
+                                 msg_type="Ticker", trade_cond=kind, odd_lot="ODD" in kind,
+                                 volume=r.get("volume"), recv_ts_ms=round(time.time()*1000), event_ts_ms=round(ts*1000))
+                audit_bar(t,last,candidate,"tick_diagnostic","excluded_from_ohlc")
             tk = {k: r.get(k) for k in ("time", "price", "volume", "turnover", "ticker_direction", "sequence", "type")}
             self.hub.publish_threadsafe(f"trade:{t}", {"type": "trade", "ticker": t, "trade": tk}, lossless=True)
 

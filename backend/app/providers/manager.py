@@ -40,6 +40,7 @@ class ProviderManager:
         self._stop = asyncio.Event()
         self.listeners: list = []  # callable(name)：切换后通知（如触发拉链）
         self._apply_mute()
+        self.hub.bar_owner=lambda t: "nightwatch" if self.s.moomoo_code(t) is None else self.active_name
 
     @property
     def active(self):
@@ -106,17 +107,24 @@ class ProviderManager:
             if self.active_name != name:
                 return n  # 中途切走
             q = p.quote(t)
+            if self.active_name != name:
+                return n
             if q and q.get("last_price"):
                 self.hub.publish_threadsafe(f"quote:{t}", {"type": "quote", "ticker": t, "quote": {
                     **q, "ts": time.time(), "source": name}})
                 n += 1
             for b in p.bars(t, "1m", limit=3):
+                if self.active_name != name:
+                    return n
                 dt = b["dt"]
                 bar = normalize_bar(t, {"time": wall(dt), "time_str": dt.strftime("%H:%M"), "open": b["open"],
                                         "high": b["high"], "low": b["low"], "close": b["close"],
                                         "volume": b["volume"], "price_source": p.label}, name)
                 if not bar or not in_kline_session(t, bar["time"]):
                     continue
+                recv_ms=round(time.time()*1000)
+                bar.update(msg_type="ProviderKline",authoritative=True,recv_ts_ms=recv_ms,
+                           event_ms=recv_ms,event_ts_ms=None)
                 if self.klines is not None:
                     self.klines.upsert(t, dt.strftime("%Y-%m-%d"), bar)
                 self.hub.publish_threadsafe(f"bar:{t}", {"type": "bar", "ticker": t, "bar": bar}, key="1m")

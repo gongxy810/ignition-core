@@ -7,6 +7,10 @@
 
 /** /api/klines 与 /ws `bar:{T}` 推送里的一根 1m K 线。 */
 export interface ApiBar {
+  authoritative?: boolean;
+  msg_type?: string;
+  recv_ts_ms?: number;
+  event_ts_ms?: number | null;
   event_ms?: number;
   time: number;
   ts_utc?: number;

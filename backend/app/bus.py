@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import threading
+from app.sources.bar_guard import audit_bar, valid_bar
 from collections import deque
 from typing import Any
 
@@ -86,6 +87,8 @@ class Hub:
         self.max_events = max_events
         self.loop: asyncio.AbstractEventLoop | None = None
         self.published = 0
+        self.bar_owner = None
+        self.bar_rejected = 0
         # 跨线程发布的缓冲：一次事件循环回调清空一整批。逐条 call_soon_threadsafe 在高峰每秒数千条时，
         # 每条都要写一次 self-pipe 并重抢 GIL，SDK 回调线程因此跟不上推送（12-17 积压 200 万条）
         self._pend_state: dict[tuple, tuple] = {}
@@ -102,10 +105,14 @@ class Hub:
         self._subs.add(sub)
         for (topic, key), msg in self._last.items():
             if sub.matches(topic):
+                if topic.startswith("bar:") and self.latest(topic,key) is None:
+                    continue
                 sub._offer(topic, key, msg, False)
         return sub
 
     def publish(self, topic: str, msg: Any, key: str = "", lossless: bool = False) -> None:
+        if topic.startswith("bar:") and isinstance(msg, dict) and not self._accept_bar(topic, msg, self._last.get((topic,key))):
+            return
         self.published += 1
         if not lossless:
             prev = self._last.get((topic, key))
@@ -126,6 +133,10 @@ class Hub:
             else:
                 # 状态类主题只留最新一条；bar 在分钟交界处两根都保留
                 slot = (topic, key, msg["bar"]["time"] // 60 % 2 if topic.startswith("bar:") else None)
+                if topic.startswith("bar:") and isinstance(msg,dict):
+                    pending=self._pend_state.get(slot)
+                    if not self._accept_bar(topic,msg,pending[1] if pending else None):
+                        return
                 self._pend_state.pop(slot, None)
                 self._pend_state[slot] = (topic, msg, key)
             if self._pend_scheduled:
@@ -135,6 +146,34 @@ class Hub:
             self.loop.call_soon_threadsafe(self._flush_pending)
         except RuntimeError:  # 关闭竞态：循环刚关
             self._pend_scheduled = False
+
+    def _accept_bar(self, topic, msg, previous):
+        bar=msg.get("bar") or {}
+        # Legacy untagged frames retain their existing protocol behavior.
+        ticker=msg.get("ticker") or topic.split(":",1)[1]
+        expected=self.bar_owner(ticker) if self.bar_owner else None
+        if not bar.get("msg_type") and expected is None:
+            return True
+        if not valid_bar(bar):
+            self.bar_rejected+=1
+            return False
+        prev=previous.get("bar") if isinstance(previous,dict) else None
+        rejected=not valid_bar(bar) or bar.get("authoritative") is not True or (expected is not None and bar.get("src")!=expected)
+        if prev:
+            rejected=rejected or bar.get("time",0)<prev.get("time",0)
+        if prev and bar.get("time")==prev.get("time"):
+            rejected=rejected or bar.get("event_ms",0)<prev.get("event_ms",0)
+            if prev.get("src")==bar.get("src") and prev.get("volume") is not None and bar.get("volume") is not None:
+                rejected=rejected or bar["volume"]<prev["volume"]
+            shrinking=bar["low"]>prev["low"] or bar["high"]<prev["high"]
+            rejected=rejected or (shrinking and not bar.get("authoritative"))
+        if rejected:
+            self.bar_rejected+=1
+            if valid_bar(bar):
+                audit_bar(ticker,prev,bar,"hub","rejected_source_or_sequence")
+            return False
+        audit_bar(ticker,prev,bar,"hub")
+        return True
 
     FLUSH_MAX = 1000  # 单次回调最多派发的事件数，余下的排到下一轮，让出事件循环
 
@@ -153,7 +192,12 @@ class Hub:
             self.loop.call_soon(self._flush_pending)
 
     def latest(self, topic: str, key: str = "") -> Any:
-        return self._last.get((topic, key))
+        msg=self._last.get((topic,key))
+        if topic.startswith("bar:") and self.bar_owner and isinstance(msg,dict):
+            ticker=msg.get("ticker") or topic.split(":",1)[1]
+            if (msg.get("bar") or {}).get("src")!=self.bar_owner(ticker):
+                return None
+        return msg
 
     @property
     def subscriber_count(self) -> int:

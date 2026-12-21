@@ -5,6 +5,8 @@ module1-formulas §7 第 5 项：SPX 只用夜航社指数推送，不可用时�
 from __future__ import annotations
 
 import logging
+import math
+import time
 from datetime import datetime, timezone
 
 from app.bus import Hub
@@ -31,6 +33,8 @@ class IndexBarBuilder:
         if ticker != self.ticker:
             return
         ts = datetime.fromisoformat(as_of.replace("Z", "+00:00")).astimezone(ET)
+        if not math.isfinite(price) or price<=0:
+            return
         t_end = (wall(ts) // 60 + 1) * 60
         if self._last_tick is not None and ts < self._last_tick:
             return
@@ -56,6 +60,8 @@ class IndexBarBuilder:
                                                   "quote": {"last_price": price, "as_of": as_of, "source": PRICE_SOURCE}})
         bar = normalize_bar(self.ticker, {**self.cur, "price_source": PRICE_SOURCE}, "nightwatch")
         if bar and in_kline_session(self.ticker, bar["time"]):  # 统一口径：现金指数只有常规时段
+            bar.update(msg_type="IndexTick",authoritative=True,event_ms=round(ts.timestamp()*1000),
+                       event_ts_ms=round(ts.timestamp()*1000),recv_ts_ms=round(time.time()*1000))
             self.hub.publish(f"bar:{self.ticker}", {"type": "bar", "ticker": self.ticker, "bar": bar}, key="1m")
 
     def _flush(self) -> None:

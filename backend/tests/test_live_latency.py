@@ -103,34 +103,67 @@ async def test_opend_memory_tail_without_db(settings, monkeypatch):
         src.on_kline_rows([dict(code=code,time_key='2026-12-15 13:06:00',open=9,high=10,low=8,close=10,volume=7)])
         src.on_ticker_rows([dict(code=code,time='2026-12-15 13:05:00.100',price=7)])
         src.on_kline_rows([dict(code=code,time_key='2026-12-15 12:58:00',open=6,high=6,low=6,close=6)])
-        assert src.live_bars[sym]['close']==11
+        assert src.live_bars[sym]['close']==10
         await asyncio.sleep(0)
         b=hub.latest('bar:'+sym,'1m')['bar']
-        assert (b['time_str'],b['open'],b['high'],b['low'],b['close'],b['volume'])==('13:06',9,11,8,11,7)
-        assert b['event_ms']==int(at.timestamp()*1000)-500
+        assert (b['time_str'],b['open'],b['high'],b['low'],b['close'],b['volume'])==('13:06',9,10,8,10,7)
+        assert b['event_ms']==int(at.timestamp()*1000)
 
 
 async def test_dirty_tick_filtered_and_healed_by_official_kline(settings, monkeypatch):
-    """15:52 SPY 脏 Tick（690.7 → 697.58）：单笔离群不入 bar；连续两笔相近才确认；K_1M 高低点为权威。"""
     from app.sources import moomoo_source as mm
     from app.timeutil import ET
     from datetime import datetime
     from types import SimpleNamespace
-    hub = Hub()
+    hub=Hub()
     hub.bind_loop(asyncio.get_running_loop())
-    src = mm.MoomooSource(settings, hub, None)
-    at = datetime(2026, 12, 15, 15, 52, 30, tzinfo=ET)
-    monkeypatch.setattr(mm, 'time', SimpleNamespace(time=at.timestamp))
-    code = 'US.SPY'
-    src.on_kline_rows([dict(code=code, time_key='2026-12-15 15:53:00', open=690.82, high=690.96, low=690.53, close=690.71, volume=1)])
-    src.on_ticker_rows([dict(code=code, time='2026-12-15 15:52:29.900', price=697.58)])      # 脏价：挂起
-    assert src.live_bars['SPY']['high'] == 690.96 and src.counters['tick_outliers'] == 1
-    src.on_ticker_rows([dict(code=code, time='2026-12-15 15:52:29.950', price=690.75)])      # 正常价清掉挂起
-    assert src.live_bars['SPY']['high'] == 690.96 and src.live_bars['SPY']['close'] == 690.75
-    # 真实跳空：5 秒内连续两笔相近的离群价 → 第二笔确认放行
-    src.on_ticker_rows([dict(code=code, time='2026-12-15 15:52:30.000', price=695.00)])
-    src.on_ticker_rows([dict(code=code, time='2026-12-15 15:52:31.000', price=695.10)])
-    assert src.live_bars['SPY']['close'] == 695.10
-    # 官方 K_1M 到达：high 以官方为准（只并入最近 tick 价）
-    src.on_kline_rows([dict(code=code, time_key='2026-12-15 15:53:00', open=690.82, high=695.2, low=690.53, close=695.1, volume=2)])
-    assert src.live_bars['SPY']['high'] == 695.2
+    src=mm.MoomooSource(settings,hub,None)
+    at=datetime(2026,12,15,15,52,30,tzinfo=ET)
+    monkeypatch.setattr(mm,"time",SimpleNamespace(time=at.timestamp))
+    official=dict(code="US.SPY",time_key="2026-12-15 15:53:00",open=732.75,high=732.84,low=732.71,close=732.81,volume=4407)
+    src.on_kline_rows([official])
+    before=dict(src.live_bars["SPY"])
+    src.on_ticker_rows([dict(code="US.SPY",time="2026-12-15 15:52:29.900",price=732.5521,volume=2,type="ODD_LOT")])
+    src.on_quote_rows([dict(code="US.SPY",data_date="2026-12-15",data_time="15:52:30",last_price=732.82)])
+    assert src.live_bars["SPY"]==before
+    src.on_kline_rows([{**official,"low":720,"close":721,"volume":5000}])
+    assert src.live_bars["SPY"]["low"]==720  # A real fast move has no confirmation delay.
+    src.on_kline_rows([{**official,"low":719,"volume":4000}])
+    assert src.live_bars["SPY"]["low"]==720  # Older-volume snapshots cannot overwrite.
+    src.on_kline_rows([{**official,"volume":6000}])
+    assert src.live_bars["SPY"]["low"]==732.71  # Authoritative exchange correction is allowed.
+
+
+def test_bar_owner_and_sequence_guard():
+    hub=Hub()
+    hub.bar_owner=lambda ticker:"moomoo"
+    bar=dict(time=34260,open=100,high=101,low=99,close=100,volume=100,
+             src="moomoo",msg_type="CurKline",authoritative=True,event_ms=100)
+    def send(**updates):
+        hub.publish("bar:SPY",{"type":"bar","ticker":"SPY","bar":{**bar,**updates}},key="1m")
+    send()
+    send(src="webull",low=80,event_ms=101)
+    send(low=90,event_ms=99)
+    send(msg_type="Ticker",authoritative=False,low=80,event_ms=102)
+    assert hub.latest("bar:SPY","1m")["bar"]["low"]==99
+    send(low=90,event_ms=103,volume=101)
+    send(low=99,event_ms=104,volume=102)
+    assert hub.latest("bar:SPY","1m")["bar"]["low"]==99
+    assert hub.bar_rejected==3
+
+
+async def test_pending_old_frame_cannot_replace_newer_and_provider_switch_hides_old_snapshot():
+    hub=Hub()
+    owner=["moomoo"]
+    hub.bar_owner=lambda _:owner[0]
+    hub.bind_loop(asyncio.get_running_loop())
+    bar=dict(time=34260,open=100,high=101,low=99,close=100,volume=100,
+             src="moomoo",msg_type="CurKline",authoritative=True,event_ms=100)
+    hub.publish_threadsafe("bar:SPY",{"type":"bar","ticker":"SPY","bar":bar},key="1m")
+    hub.publish_threadsafe("bar:SPY",{"type":"bar","ticker":"SPY","bar":{**bar,"low":80,"event_ms":99}},key="1m")
+    await asyncio.sleep(0)
+    assert hub.latest("bar:SPY","1m")["bar"]["low"]==99
+    owner[0]="webull"
+    assert hub.latest("bar:SPY","1m") is None
+    sub=hub.subscribe({"bar:SPY"})
+    assert await sub.next_batch(.001)==[]
