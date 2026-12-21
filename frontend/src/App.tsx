@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import type { VelaWorkspace } from '@luxalgo/vela/workspace';
 import type { TickerInfo } from './chart/types';
 import { setTickerMeta } from './chart/ignitionProvider';
@@ -22,6 +22,8 @@ import { UoaView } from './uoa/UoaView';
 import { FlowView } from './flow/FlowView';
 import { VolView } from './vol/VolView';
 import { HeatmapView } from './heatmap/HeatmapView';
+
+const PaperView = lazy(() => import('./paper/PaperView').then(({ PaperView }) => ({ default: PaperView })));
 
 /**
  * 工作台（12/11）：顶部 3 层（标题 / 多标的 Tab / 流向汇总与工具栏）+ 主体 Grid：
@@ -170,6 +172,9 @@ export const App: React.FC = () => {
           {ready ? <VolView ticker={ticker} replayDay={replayDay} /> : <div className="banner">{error ? `后端未连接（${error}），5 秒后重试…` : '加载标的…'}</div>}
         </div>)}
       {view === 'uoa' && <UoaView />}
+      {view === 'paper' && <Suspense fallback={<div className="banner" role="status">加载 Paper Bot…</div>}>
+        <PaperView tickers={(tickers ?? []).map(t => t.ticker)} />
+      </Suspense>}
       {view === 'ambush' && <AmbushPage onSymbol={onSymbol} focus={pmFocus} onFocusDone={clearFocus} />}
       {view === 'desk' && <PremarketDesk onAmbush={(s) => { setPmFocus(s); setView('ambush'); }} onChart={onSymbol} />}
     </div>

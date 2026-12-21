@@ -232,6 +232,7 @@ class IbkrProvider:
                     "strike_time": f"{c['mat'][:4]}-{c['mat'][4:6]}-{c['mat'][6:]}",
                     "option_implied_volatility": num(r.get(F_IV)), "option_open_interest": num(r.get(F_OI)),
                     "volume": num(r.get(F_VOL)), "bid_price": num(r.get(F_BID)), "ask_price": num(r.get(F_ASK)),
+                    "last_price": num(r.get(F_LAST)),
                     "option_delta": num(r.get(F_DELTA)), "update_time": now,
                 })
         return spot, rows

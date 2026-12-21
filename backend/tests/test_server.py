@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 
 import httpx
@@ -53,6 +54,24 @@ async def _wait(pred, timeout=5.0):
             return True
         await asyncio.sleep(0.02)
     return False
+
+
+async def test_paper_routes_use_separate_database(server):
+    addr, _, app = server
+    async with await _client(addr) as client:
+        initial = await client.get("/api/paper/state")
+        assert initial.status_code == 200
+        assert initial.json()["enabled"] is False
+        config = {**initial.json()["config"], "target_delta": 0.45}
+        assert (await client.put("/api/paper/config", json=config)).json()["config"] == config
+        assert (await client.put("/api/paper/enabled", json={"enabled": True})).json()["enabled"]
+        assert (await client.get("/api/paper/positions")).json() == []
+        assert (await client.get("/api/paper/history")).json() == []
+        assert (await client.get("/api/paper/stats")).json()["trades"] == 0
+        assert (await client.post("/api/paper/close", json={"trade_id": 1})).status_code == 409
+    assert (app.state.settings.data_root / "paper_trades.db").is_file()
+    with sqlite3.connect(app.state.settings.sqlite_path.as_uri() + "?mode=ro", uri=True) as main:
+        assert main.execute("SELECT 1 FROM sqlite_master WHERE name='signal_receipts'").fetchone() is None
 
 
 async def test_end_to_end(server):

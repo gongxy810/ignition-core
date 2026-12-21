@@ -14,7 +14,7 @@ export function useQuotes(): QuoteItem[] {
  * 顶部第 1 层（32px）：视图切换 · 标题 · LIVE / 休市回放点 · MOC 开关 · 标的名（点开搜索）+ 现价 · 今日信号数 · 布局模式。
  * 原第 2 层 TICKERS 横向列表已移除，改为 TradingView 式搜索框（TickerPicker.tsx）。
  */
-export type ViewName = 'chart' | 'heatmap' | 'ambush' | 'desk' | 'uoa' | 'flow' | 'vol';
+export type ViewName = 'chart' | 'heatmap' | 'ambush' | 'desk' | 'uoa' | 'flow' | 'vol' | 'paper';
 export type LayoutMode = 'standard' | 'wide' | 'chart';
 export const LAYOUTS: Array<{ k: LayoutMode; l: string }> = [{ k: 'standard', l: '标准' }, { k: 'wide', l: '宽屏双右栏' }, { k: 'chart', l: '纯图' }];
 
@@ -42,6 +42,7 @@ export const HeaderBar: React.FC<HeaderProps> = React.memo(({ view, onView, layo
         <button type="button" role="tab" data-testid="tab-heatmap" className={`chip ${view === 'heatmap' ? 'is-active' : ''}`} onClick={() => onView('heatmap')}>热力图</button>
         <button type="button" role="tab" data-testid="tab-flow" className={`chip ${view === 'flow' ? 'is-active' : ''}`} onClick={() => onView('flow')}>对冲流</button>
         <button type="button" role="tab" data-testid="tab-vol" className={`chip ${view === 'vol' ? 'is-active' : ''}`} onClick={() => onView('vol')}>波动率</button>
+        <button type="button" role="tab" aria-selected={view === 'paper'} className={`chip ${view === 'paper' ? 'is-active' : ''}`} onClick={() => onView('paper')}>Paper Bot</button>
         <button type="button" role="tab" data-testid="tab-ambush" className={`chip ${view === 'ambush' ? 'is-active' : ''}`} onClick={() => onView('ambush')}>埋伏标尺</button>
         <button type="button" role="tab" data-testid="tab-desk" className={`chip ${view === 'desk' ? 'is-active' : ''}`} onClick={() => onView('desk')}>盘前结构台</button>
         <button type="button" role="tab" data-testid="tab-uoa" className={`chip ${view === 'uoa' ? 'is-active' : ''}`} onClick={() => onView('uoa')}>异动扫描</button>

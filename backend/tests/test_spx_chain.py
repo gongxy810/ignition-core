@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import types
+from datetime import date
 
 import pandas as pd
 
@@ -46,7 +47,8 @@ def test_option_code_candidates(settings):
     assert not settings.model_copy(update={"MOOMOO_OPTION_CODE_MAP": "SPX:-"}).has_option_chain("SPX")
 
 
-def test_spx_chain_from_opend_spot_from_index(settings):
+def test_spx_chain_from_opend_spot_from_index(settings, monkeypatch):
+    monkeypatch.setattr("app.services.chain_service.chain_date", lambda _: date(2026, 12, 18))
     svc, ctx, _ = _svc(settings, "US.SPX")
     spot, rows = svc._fetch_moomoo("SPX")
     assert spot == 7012.5 and len(rows) == 34

@@ -31,6 +31,7 @@ from app.storage.klines import KlineStore, overlay_live_bar
 from app.feed.health import LeaderLease
 from app.ops.loop_monitor import GcKeeper, LoopMonitor
 from app.services.chain_service import ChainService
+from app.paper_trader.service import PaperService, router as paper_routes
 from app.services.orderflow_service import OrderflowService, run_sweep_migration
 from app.services.spx_bars import IndexBarBuilder
 from app.services.spx_gap_fill import SpxGapFiller
@@ -375,6 +376,11 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
                                   heatmap=heatmap, time_sales=time_sales, uoa=uoa,
                                   flow_panel=flow_panel, vol=vol, vendor_heatmap=vendor_heatmap, micro=micro,
                                   watchdog=watchdog, session_health=session, premarket=premarket)
+        paper = PaperService(s.data_root / "paper_trades.db", max(60, s.CHAIN_INTERVAL_S + 60))
+        app.state.paper = paper
+        chain.snapshot_listener = paper.on_snapshot
+        if start_sources:
+            tasks.append(asyncio.create_task(paper.run(analytics, replay), name="paper-trader"))
         # SQLite reads and feed processing compete for the GIL on Windows.
         previous_interval = sys.getswitchinterval()
         sys.setswitchinterval(min(previous_interval, 0.001))
@@ -419,12 +425,14 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             for t in tasks:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await t
+            paper.stop()
             await step("nightwatch", nw.aclose)
             await tstep("kline_db", kdb.close, timeout=None)
             await tstep("main_db", main_db.close, timeout=None)
             logging.getLogger("app.shutdown").info("优雅关闭完成，用时 %.1f s", time.monotonic() - t_stop)
 
     app = FastAPI(title="ignition-core", lifespan=lifespan)
+    app.include_router(paper_routes)
 
     def st():
         return app.state

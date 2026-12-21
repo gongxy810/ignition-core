@@ -140,5 +140,6 @@ class WebullProvider:
                          "option_implied_volatility": None if iv is None else (iv * 100 if iv <= 5 else iv),
                          "option_open_interest": num(r.get("oi")), "volume": num(r.get("volume")),
                          "bid_price": num(r.get("bid")), "ask_price": num(r.get("ask")),
+                         "last_price": num(r.get("last_price", r.get("last"))),
                          "option_delta": num(r.get("delta")), "update_time": now})
         return num(res.get("spot")), rows

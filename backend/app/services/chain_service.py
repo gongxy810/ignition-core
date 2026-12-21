@@ -90,6 +90,7 @@ class ChainService:
         self.spot_fallback = None  # callable(ticker)：休市时指数无推送 → 最近交易日本地收盘
         self.option_code: dict[str, str] = {}  # 探测成功的期权链底层代码
         self.listeners: list = []  # callable(ticker, chain, spot, levels, now)：链刷新后通知（分析服务）
+        self.snapshot_listener = None
         self.providers = None  # ProviderManager：当前数据源（moomoo / ibkr / webull）；None = 只用 OpenD
         self._kick = asyncio.Event()  # 数据源切换后立即拉一轮
         self.fetch_timeout_s = FETCH_TIMEOUT_S
@@ -207,6 +208,8 @@ class ChainService:
             self._levels[ticker] = res
             return res
         now = datetime.now(ET)
+        if self.snapshot_listener is not None:
+            self.snapshot_listener(ticker, rows, now)
 
         def work():
             chain = chain_from_snapshot_rows(rows)
