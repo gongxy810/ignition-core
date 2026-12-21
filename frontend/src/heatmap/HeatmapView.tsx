@@ -2,17 +2,18 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../services/api';
 import { fmtUsdK, useLiveKick } from '../panel/workbench';
 import { fmtPrice } from '../panel/format';
+import { useTickerSeries } from '../chart/useTickerSeries';
 import type { FlowResp } from '../panel/types';
 import { AXIS_H, GUTTER, drawHiro, drawOverlay, drawStrikes, prep, railWidth, strikesWidth } from './draw';
 import { createHeatRenderer, type HeatRenderer } from './glHeat';
 import {
   LENSES, N_MIN, SRC_LABEL, STATUS_TEXT, cellAt, decode, heatQuery, hhmm, hiroPoints, loadHeatOpts, mergeDelta, minuteAt, priceAt, priceRange,
-  saveHeatOpts, type Box, type HeatFrame, type HeatOpts, type PressureResp,
+  saveHeatOpts, autoPriceRange, type Candle, type Box, type HeatFrame, type HeatOpts, type PressureResp,
 } from './model';
 
 /**
  * 规格 1.3 时空热力图页：左 20% 行权价柱 ｜ 右 80% 热力图 + 蜡烛（同一价格轴），正下方独立的 HIRO 紫线（共享时间轴）。
- * 数据来自 /api/pressure-map（新帧经 /ws pressure:{T} 通知，先拉增量，60 s 兜底轮询）；HIRO 用主面板已有的 /api/flow。
+ * 热力场来自 /api/pressure-map（WS 通知拉增量，60 s 兜底）；实时蜡烛复用主图 marketData，回放使用历史切片。
  */
 const HIRO_H = 110;
 
@@ -111,9 +112,43 @@ export const HeatmapView: React.FC<{ ticker: string; flow: FlowResp | null }> = 
     else if (keep.current?.t !== ticker || (resp && resp.status !== 'computing')) keep.current = null;
     return keep.current;
   }, [resp, ticker]);
-  const r = shown?.r ?? null;
+  const snapshot = shown?.r ?? null;
   const f = shown?.f ?? null;
-  const points = resp?.replay_points ?? r?.replay_points ?? [];
+  const points = resp?.replay_points ?? snapshot?.replay_points ?? [];
+  const [visible, setVisible] = useState(() => !document.hidden);
+  useEffect(() => {
+    const update = () => setVisible(!document.hidden);
+    document.addEventListener('visibilitychange', update);
+    return () => document.removeEventListener('visibilitychange', update);
+  }, []);
+  const live = !!snapshot && !!(snapshot.live || snapshot.stale) && !snapshot.replay && snapshot.at == null && drag === null && at === null;
+  const series = useTickerSeries(ticker, visible && live, live, true);
+  const version = series?.version ?? -1;
+  const r = useMemo(() => {
+    if (!snapshot) return null;
+    const day = snapshot.day ? Date.parse(snapshot.day + 'T00:00:00Z') / 1000 : NaN;
+    if (live && series) {
+      const candles: Candle[] = series.bars.filter(b => b.ohlc_valid !== false && b.time >= day + 34200 && b.time < day + 57600)
+        .map(b => [b._endChartTs ?? b.time + 60, b.open, b.high, b.low, b.close]);
+      if (candles.length) {
+        const spot = candles[candles.length - 1][4];
+        return { ...snapshot, candles, spot, strikes: snapshot.strikes ? { ...snapshot.strikes, spot } : undefined };
+      }
+    }
+    if (drag !== null || snapshot.replay || snapshot.at != null) {
+      const selected = drag ?? snapshot.at;
+      const minutes = selected ? Number(selected.slice(0, 2)) * 60 + Number(selected.slice(3, 5)) : 570 + (snapshot.now_idx ?? 0);
+      const candles = (snapshot.candles ?? []).filter(c => c[0] <= day + minutes * 60);
+      const spot = candles.length ? candles[candles.length - 1][4] : undefined;
+      return { ...snapshot, candles, spot, strikes: snapshot.strikes && spot !== undefined ? { ...snapshot.strikes, spot } : undefined };
+    }
+    return snapshot;
+  }, [snapshot, series, version, live, drag]);
+  const [manualRange, setManualRange] = useState<[number, number] | null>(null);
+  useEffect(() => setManualRange(null), [ticker, snapshot?.day]);
+  const autoRange = r && f ? autoPriceRange(r, f) : f ? priceRange(f) : [0, 1];
+  const range = useMemo<[number, number]>(() => manualRange ?? [autoRange[0], autoRange[1]],
+    [manualRange, autoRange[0], autoRange[1]]);
 
   const [boxRef, size] = useSize<HTMLDivElement>();
   const leftW = strikesWidth(size.w);
@@ -122,6 +157,37 @@ export const HeatmapView: React.FC<{ ticker: string; flow: FlowResp | null }> = 
   const topH = Math.max(0, size.h - hiroH);
   const plotH = Math.max(0, topH - AXIS_H);
   const heat: Box = useMemo(() => ({ x: GUTTER, y: 0, w: Math.max(0, rightW - GUTTER - railWidth(!o.hiroSub)), h: plotH }), [rightW, plotH, o.hiroSub]);
+  const axisDrag = useRef<{ y: number; range: [number, number] } | null>(null);
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el) return;
+    const wheel = (e: WheelEvent) => {
+      const y = e.clientY - el.getBoundingClientRect().top;
+      if (!f || y < 0 || y > heat.h || heat.h <= 0) return;
+      e.preventDefault();
+      const anchor = priceAt(y, range, heat);
+      const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? heat.h : 1);
+      const factor = Math.exp(Math.max(-1, Math.min(1, delta * .001)));
+      const next: [number, number] = [anchor + (range[0] - anchor) * factor, anchor + (range[1] - anchor) * factor];
+      if (next.every(Number.isFinite) && next[1] - next[0] > Math.abs(f.step) * .01) setManualRange(next);
+    };
+    el.addEventListener('wheel', wheel, { passive: false });
+    return () => el.removeEventListener('wheel', wheel);
+  }, [boxRef, range, heat, f]);
+  const onAxisDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (e.button !== 0 || e.clientX - rect.left > leftW + GUTTER || e.clientY - rect.top > heat.h || !f) return;
+    axisDrag.current = { y: e.clientY, range };
+    setTip(null);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    e.preventDefault();
+  };
+  const onAxisMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const start = axisDrag.current;
+    if (!start || heat.h <= 0) return;
+    const shift = (e.clientY - start.y) / heat.h * (start.range[1] - start.range[0]);
+    setManualRange([start.range[0] + shift, start.range[1] + shift]);
+  };
   const strikeCv = useRef<HTMLCanvasElement>(null);
   const glCv = useRef<HTMLCanvasElement>(null);
   const overCv = useRef<HTMLCanvasElement>(null);
@@ -149,35 +215,39 @@ export const HeatmapView: React.FC<{ ticker: string; flow: FlowResp | null }> = 
     go();
     return () => { dead = true; window.clearTimeout(timer); };
   }, [ticker]);
-  const pts = useMemo(() => hiroPoints(flow?.series, r?.day, r?.replay ? (r.now_idx ?? 0) : N_MIN), [flow, r]);
+  const pts = useMemo(() => hiroPoints(flow?.series, snapshot?.day, snapshot?.replay ? (snapshot.now_idx ?? 0) : N_MIN),
+    [flow, snapshot?.day, snapshot?.replay, snapshot?.now_idx]);
   const smooth = r?.mode_applied !== 'discrete_strike';
   useEffect(() => {
     const cv = glCv.current;
-    if (!cv || !ren.current || heat.w <= 0 || heat.h <= 0) return;
+    if (!visible || !cv || !ren.current || heat.w <= 0 || heat.h <= 0) return;
     const dpr = window.devicePixelRatio || 1;
     const pw = Math.round(heat.w * dpr); const ph = Math.round(heat.h * dpr);
     if (cv.width !== pw) cv.width = pw;                       // 尺寸不变不重设（重设会清空画布）
     if (cv.height !== ph) cv.height = ph;
-    ren.current.draw(f, smooth, N_MIN, o.palette);
-  }, [f, smooth, heat, o.palette]);
+    ren.current.draw(f, smooth, N_MIN, o.palette, range);
+  }, [f, smooth, heat, o.palette, range, visible]);
   useEffect(() => {
+    if (!visible) return;
     const g = prep(overCv.current, rightW, topH);
     const s = prep(strikeCv.current, leftW, topH);
     if (!r || !f) return;
-    const rg = priceRange(f);
+    const rg = range;
     if (g) drawOverlay(g, r, f, rg, heat, o, { pts, prevClose });
     if (s) drawStrikes(s, r, rg, { x: 0, y: 0, w: leftW, h: plotH }, o.palette);
-  }, [r, f, o, heat, leftW, rightW, topH, plotH, pts, prevClose]);
+  }, [r, f, o, heat, leftW, rightW, topH, plotH, pts, prevClose, range, visible]);
   useEffect(() => {
+    if (!visible) return;
     const g = prep(hiroCv.current, rightW, HIRO_H);
     if (g) drawHiro(g, pts, { x: GUTTER, y: 4, w: heat.w, h: HIRO_H - 8 }, f ? f.now : null, o.palette);
-  }, [pts, rightW, heat, f, o.palette]);
+  }, [pts, rightW, heat, f, o.palette, visible]);
 
   const [tip, setTip] = useState<{ x: number; y: number; lines: string[] } | null>(null);
   const onMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (axisDrag.current) return;
     const q = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - q.left; const y = e.clientY - q.top;
-    const c = f && x >= heat.x && y <= heat.h ? cellAt(f, minuteAt(x, heat), priceAt(y, priceRange(f), heat)) : null;
+    const c = f && x >= heat.x && y <= heat.h ? cellAt(f, minuteAt(x, heat), priceAt(y, range, heat)) : null;
     if (!f || !c) { setTip(null); return; }
     setTip({ x, y, lines: [`${hhmm(f.cols[c.c])} ET · ${fmtPrice(f.lo + c.r * f.step)}`,
       Number.isFinite(c.z) ? `${fmtUsdK(c.z, true)} · 强度 ${(c.v * 100).toFixed(0)}%` : '—', SRC_LABEL[c.src] ?? ''] });
@@ -218,11 +288,15 @@ export const HeatmapView: React.FC<{ ticker: string; flow: FlowResp | null }> = 
             onChange={(e) => { const i = Number(e.target.value); setDrag(i >= points.length ? null : points[i]); }} />
           <b className="mono">{drag ?? (r?.live ? '实时' : '最新')}</b></label>
         <button type="button" className="chip sm" disabled={drag === null} onClick={() => setDrag(null)}>回到最新</button>
+        <button type="button" className="chip sm" onClick={() => setManualRange(null)}
+          title="滚轮缩放价格轴，拖动左侧价格轴平移，双击图表恢复自动范围">重置视图</button>
         <span className="spacer" />
         <span className="dim mono" data-testid="hm-meta"
           title={[defs.intraday_sigma, defs.sigma_surface, defs.charm_dt, defs.baseline].filter(Boolean).join('\n')}>{meta}</span>
       </div>
-      <div className="hm-body" ref={boxRef}>
+      <div className="hm-body" ref={boxRef} onPointerDown={onAxisDown} onPointerMove={onAxisMove}
+        onPointerUp={() => { axisDrag.current = null; }} onPointerCancel={() => { axisDrag.current = null; }}
+        onLostPointerCapture={() => { axisDrag.current = null; }} onDoubleClick={() => setManualRange(null)}>
         <div className="hm-strikes" style={{ width: leftW, height: topH }} data-testid="hm-strikes">
           <canvas ref={strikeCv} /><span className="hm-cap">{BAR_CAP[o.lens]}</span></div>
         <div className="hm-map" style={{ left: leftW, width: rightW, height: topH }} onMouseMove={onMove} onMouseLeave={() => setTip(null)} data-testid="hm-map">

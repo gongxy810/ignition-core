@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { VelaWorkspace } from '@luxalgo/vela/workspace';
 import { IgnitionProvider, hasVolume, toVelaBars, velaTimeOf, type MarketDemand } from './ignitionProvider';
 import { VELA_TIMEFRAMES, barsStore, marketKey, tickerOf } from './marketStore';
-import { displayBarsFor, marketData, type TickerSeries } from './marketData';
+import { displayBarsFor } from './marketData';
 import { registerIgnitionTheme } from './theme';
 import { volumeAction } from './volumeSync';
 import { panelStore, usePanelOf } from '../panel/panelStore';
@@ -17,7 +17,7 @@ import { PULSE_TYPE, registerMicroIndicators } from '../indicators/microLayers';
 import { KEYLEVELS_TYPE, registerKeyLevels } from '../indicators/keyLevels';
 import { EVENTS_TYPE, FLOWLINES_TYPE, FLOW_TYPE, LEVELS_TYPE, registerOverlayIndicators } from '../indicators/overlays';
 import { replayBanner } from '../panel/format';
-import { liveSocket, type BarMsg } from '../services/ws';
+import { useTickerSeries } from './useTickerSeries';
 import { workstation } from '../styles/tokens';
 
 /**
@@ -77,40 +77,6 @@ const safeStorage = {
 };
 
 /** 订阅一个标的的 1m 序列（加载历史 + 实时推送），返回序列与版本号（变化即重渲染）。 */
-function useTickerSeries(ticker: string | null, visible: boolean): TickerSeries | null {
-  const series = useMemo(() => (ticker ? marketData.get(ticker, hasVolume(ticker)) : null), [ticker]);
-  useSyncExternalStore(
-    (cb) => (visible && series ? series.onChange(cb) : () => {}),
-    () => (series ? series.version : -1),
-  );
-  useEffect(() => {
-    if (!series) return;
-    const ac = new AbortController();
-    if (series.status === 'idle' || series.status === 'error') void series.load();
-    else if (series.status !== 'loading') void series.resync(ac.signal);
-    const off = liveSocket.subscribe([`bar:${series.ticker}`, `klines:${series.ticker}`]);
-    // 断线 → 重连：补拉当日 K 线（断线期间漏收的分钟 / 后端缺口补齐的结果），图上不留人为缺口
-    let wasDown = false;
-    const offSt = liveSocket.onStatus((st) => {
-      if (st !== 'open') { wasDown = true; return; }
-      if (wasDown) { wasDown = false; void series.resync(ac.signal); }
-    });
-    return () => { off(); offSt(); ac.abort(); };
-  }, [series]);
-  return series;
-}
-
-// 全局：/ws 的 bar 推送写进对应标的的序列（只更新已建的序列）
-liveSocket.onItem((it) => {
-  if (it.type === 'klines' && typeof it.ticker === 'string' && 'day' in it && typeof it.day === 'string') {
-    void marketData.peek(it.ticker)?.reloadDay(it.day);
-    return;
-  }
-  if (it.type !== 'bar') return;
-  const m = it as BarMsg;
-  marketData.peek(m.ticker)?.applyLive(m.bar);
-});
-
 export interface VelaChartProps {
   ticker: string;
   onTickerChange: (ticker: string) => void;

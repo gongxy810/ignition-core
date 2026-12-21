@@ -126,6 +126,25 @@ export function bridgeGaps(f: HeatFrame): HeatFrame {
 export interface Box { x: number; y: number; w: number; h: number }
 /** 价格轴覆盖全部行（含半格边缘）。左栏与热力图用同一个函数，天然对齐。 */
 export const priceRange = (f: Pick<HeatFrame, 'lo' | 'step' | 'n'>): [number, number] => [f.lo - f.step / 2, f.lo + (f.n - 0.5) * f.step];
+
+export function autoPriceRange(r: PressureResp, f: HeatFrame): [number, number] {
+  const strikes = r.strikes?.strike ?? [];
+  const values = r.strikes?.values ?? [];
+  const peak = values.reduce((m, v) => Number.isFinite(v) ? Math.max(m, Math.abs(v)) : m, 0);
+  const prices = strikes.filter((k, i) => Number.isFinite(k) && peak > 0 && Number.isFinite(values[i]) && Math.abs(values[i]) >= peak * .05);
+  for (const [, , high, low] of r.candles ?? []) {
+    if (Number.isFinite(high)) prices.push(high);
+    if (Number.isFinite(low)) prices.push(low);
+  }
+  if (Number.isFinite(r.spot)) prices.push(r.spot!);
+  if (!prices.length) return priceRange(f);
+  const unique = [...new Set(strikes.filter(Number.isFinite))].sort((a, b) => a - b);
+  const gaps = unique.slice(1).map((k, i) => k - unique[i]).filter(x => x > 0);
+  const spacing = gaps.length ? Math.min(...gaps) : Math.abs(f.step);
+  const lo = Math.min(...prices), hi = Math.max(...prices);
+  const pad = Math.max((hi - lo) * .1, 2 * spacing, Math.max(Math.abs(lo), 1) * 1e-6);
+  return [lo - pad, hi + pad];
+}
 export const yOf = (p: number, rg: [number, number], b: Pick<Box, 'y' | 'h'>): number => b.y + b.h * (1 - (p - rg[0]) / (rg[1] - rg[0]));
 export const priceAt = (y: number, rg: [number, number], b: Pick<Box, 'y' | 'h'>): number => rg[0] + (1 - (y - b.y) / b.h) * (rg[1] - rg[0]);
 export const xOf = (min: number, b: Pick<Box, 'x' | 'w'>): number => b.x + (min / N_MIN) * b.w;

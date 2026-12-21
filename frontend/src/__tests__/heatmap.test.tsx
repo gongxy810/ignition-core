@@ -5,10 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../services/api';
 import { HeatmapView } from '../heatmap/HeatmapView';
 import { createHeatRenderer } from '../heatmap/glHeat';
+import * as heatDraw from '../heatmap/draw';
+import { marketData, normalizeApiBar } from '../chart/marketData';
 import { AXIS_H, GUTTER, drawOverlay, longDay, railWidth, strikesWidth } from '../heatmap/draw';
 import {
   HEAT_DEFAULTS, HEAT_KEY, N_MIN, TRACE_BG, divergingTrace, paletteColor, aggregate, cellAt, columnScaled, contour, contourSegs, decode, encodeColumn, mergeDelta, patchFrame, diverging, encodeTexture, heatQuery, hhmm, hiroPoints,
-  axisTicks, colorScale, fmtScale, loadHeatOpts, minuteAt, priceAt, priceRange, vannaMarks, xOf, yOf, type Candle, type PressureResp,
+  axisTicks, autoPriceRange, colorScale, fmtScale, loadHeatOpts, minuteAt, priceAt, priceRange, vannaMarks, xOf, yOf, type Candle, type PressureResp,
 } from '../heatmap/model';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -38,6 +40,12 @@ describe('热力图缺口桥接', () => {
 });
 
 describe('热力图纯函数', () => {
+  it('默认价格范围剔除5%以下远端噪声，并包含蜡烛、现货和至少两档边距', () => {
+    const r = resp({ strikes: { strike: [500, 699, 700, 701, 900], values: [.01, 10, -100, 6, .01], spot: 703 },
+      spot: 703, candles: [[OPEN + 60, 700, 704, 698, 703]] });
+    expect(autoPriceRange(r, decode(r)!)).toEqual([696, 706]);
+    expect(autoPriceRange(resp({ strikes: undefined, candles: [], spot: undefined }), decode(resp())!)).toEqual([698.5, 701.5]);
+  });
   it('解码矩阵；状态不对或尺寸不符返回 null', () => {
     const f = decode(resp())!;
     expect([f.n, f.nc, f.now]).toEqual([3, 3, 10]);
@@ -118,6 +126,64 @@ describe('热力图页面', () => {
   const flush = async (ms = 0) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
   const btn = (t: string) => [...el.querySelectorAll('button')].find((x) => x.textContent === t)!;
   const q = (id: string) => el.querySelector(`[data-testid=${id}]`);
+
+  it('实时共享Store的forming bar独立于热力图快照，左右同轴且手动范围保持', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1000);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600);
+    vi.spyOn(heatDraw, 'prep').mockReturnValue({} as CanvasRenderingContext2D);
+    vi.spyOn(heatDraw, 'drawHiro').mockImplementation(() => {});
+    const overlay = vi.spyOn(heatDraw, 'drawOverlay').mockImplementation(() => {});
+    const strikes = vi.spyOn(heatDraw, 'drawStrikes').mockImplementation(() => {});
+    const pressure = vi.spyOn(api, 'pressureMap').mockResolvedValue(resp({ live: false, stale: true }));
+    vi.spyOn(api, 'quotes').mockResolvedValue([]);
+    vi.spyOn(api, 'klineDays').mockResolvedValue([]);
+    const series = marketData.get('SPY', true);
+    const raw = { time: OPEN + 120, open: 700, high: 702, low: 699, close: 701, volume: 1, event_ms: 10 };
+    series.bars = [normalizeApiBar(raw, true)!]; series.status = 'ready'; series.version++;
+    act(() => root.render(<HeatmapView ticker="SPY" flow={null} />));
+    await flush();
+    expect(overlay.mock.lastCall![1].candles![0][4]).toBe(701);
+    act(() => series.applyLive({ ...raw, high: 705, close: 704, event_ms: 20 }));
+    await flush(20);
+    expect(pressure).toHaveBeenCalledTimes(1);
+    expect(overlay.mock.lastCall![1].candles![0][4]).toBe(704);
+    expect(overlay.mock.lastCall![3]).toEqual(strikes.mock.lastCall![2]);
+    const body = el.querySelector('.hm-body')!;
+    act(() => body.dispatchEvent(new WheelEvent('wheel', { deltaY: -300, clientY: 100, bubbles: true, cancelable: true })));
+    let manual = overlay.mock.lastCall![3];
+    act(() => {
+      body.dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: 10, clientY: 100, bubbles: true }));
+      body.dispatchEvent(new MouseEvent('pointermove', { clientX: 10, clientY: 150, bubbles: true }));
+      body.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    });
+    const panned = overlay.mock.lastCall![3];
+    expect(panned[0]).not.toBe(manual[0]);
+    expect(panned[1] - panned[0]).toBeCloseTo(manual[1] - manual[0]);
+    manual = panned;
+    act(() => series.applyLive({ ...raw, high: 710, close: 709, event_ms: 30 }));
+    await flush(20);
+    expect(overlay.mock.lastCall![3]).toEqual(manual);
+    act(() => btn('重置视图').click());
+    expect(overlay.mock.lastCall![3]).not.toEqual(manual);
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    act(() => document.dispatchEvent(new Event('visibilitychange')));
+    const paints = overlay.mock.calls.length;
+    act(() => series.applyLive({ ...raw, high: 712, close: 711, event_ms: 40 }));
+    await flush(20);
+    expect(overlay).toHaveBeenCalledTimes(paints);
+    hidden.mockReturnValue(false);
+    act(() => document.dispatchEvent(new Event('visibilitychange')));
+    expect(overlay.mock.lastCall![1].candles![0][4]).toBe(711);
+    const slider = q('hm-slider') as HTMLInputElement;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(slider, '0');
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(overlay.mock.lastCall![1].candles).toEqual([]);
+    act(() => series.applyLive({ ...raw, close: 715, event_ms: 50 }));
+    await flush(20);
+    expect(overlay.mock.lastCall![1].candles).toEqual([]);
+  });
 
   it('控件改变请求参数；局限提示与色阶回退标注可见；没有画布上下文也不崩', async () => {
     const spy = vi.spyOn(api, 'pressureMap').mockImplementation(async () => resp());
@@ -234,7 +300,8 @@ describe('热力图 WebGL 局部更新', () => {
         if (/^[A-Z0-9_]+$/.test(k)) return k.length;
         if (k === 'isContextLost') return () => false;
         if (k === 'getShaderParameter' || k === 'getProgramParameter') return () => true;
-        return (...a: unknown[]) => { calls.push(k === 'texSubImage2D' ? `sub:${a[2]}` : k === 'texParameteri' ? `tp:${a[1]}:${a[2]}` : k); return 1; };
+        if (k === 'getUniformLocation') return (_p: unknown, name: string) => name;
+        return (...a: unknown[]) => { calls.push(k === 'uniform2f' ? `u:${a[0]}:${a[1]}:${a[2]}` : k === 'texSubImage2D' ? `sub:${a[2]}` : k === 'texParameteri' ? `tp:${a[1]}:${a[2]}` : k); return 1; };
       },
     });
     return { gl, calls };
@@ -257,6 +324,26 @@ describe('热力图 WebGL 局部更新', () => {
     calls.length = 0;
     r.draw(decode(resp())!, true, 391);                     // 新整图（新数组）→ 整张重传
     expect(calls.filter((c) => c === 'texImage2D')).toHaveLength(1);
+  });
+  it('价格范围只改变WebGL取样坐标，2D单元格中心与共用Y轴一致', () => {
+    const { gl, calls } = stubGl();
+    const cv = { width: 100, height: 60, getContext: () => gl, addEventListener: () => {}, removeEventListener: () => {} } as unknown as HTMLCanvasElement;
+    const renderer = createHeatRenderer(cv), frame = decode(resp())!;
+    renderer.draw(frame, true, 391);
+    calls.length = 0;
+    renderer.draw(frame, true, 391, 'trace', [697, 703]);
+    expect(calls).toContain('u:yrange:-0.5:1.5');
+    expect(calls.filter(c => c === 'texImage2D' || c.startsWith('sub:'))).toEqual([]);
+    const fillRect = vi.fn(), clearRect = vi.fn();
+    const context = { fillRect, clearRect };
+    const fallback = createHeatRenderer({ width: 100, height: 60,
+      getContext: (kind: string) => kind === '2d' ? context : null } as unknown as HTMLCanvasElement);
+    fallback.draw(frame, false, 391, 'trace', [697, 703]);
+    const row = fillRect.mock.calls.find(c => c[0] === 0 && c[1] === 25)!;
+    expect(row[1] + row[3] / 2).toBe(yOf(700, [697, 703], { y: 0, h: 60 }));
+    clearRect.mockClear();
+    fallback.draw(frame, false, 391, 'trace', [696, 704]);
+    expect(clearRect).toHaveBeenCalled();
   });
   it('连续场纹理用 LINEAR 平滑，离散行权价块用 NEAREST；色板切换只改 uniform', () => {
     const { gl, calls } = stubGl();
