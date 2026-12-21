@@ -715,6 +715,14 @@ class VolSurfaceService:
         atm0 = v["atm_0dte"] if v else {"mode": None, "value": None}
         w = d["cone"].get("windows") or {}
         yz20 = (w.get("20d") or {}).get("yz")
+        rth_day = date.fromisoformat(day)
+        session_bars = int(vs.day_minutes(rth_day, 390) // 5)
+        rth_open = wall(datetime.combine(rth_day, dtime(9, 30), ET))
+        asof = wall(at if at is not None else self.now_fn())
+        closes = rv.completed_5m_closes(source, rth_open, asof, session_bars)
+        rv5 = rv.realized_5m(closes, session_bars) or dict.fromkeys(("rv_5m", "bpv_5m", "jump_5m", "jump_share"))
+        near_iv = v["slices"][0]["skew"]["atm_iv"] if v and v["slices"] else None
+        iv_rv_ratio = atm30 / yz20 if atm30 is not None and yz20 is not None and yz20 > 0 else None
         past = [e for e in evs if e.effective.isoformat() <= d["asof"]]
         ex = {f"{n}d": vs.yz_ex(d["rows"], past, n) for n in rv.WINDOWS} if past else None
         diff = lambda a, b: None if a is None or b is None else a - b  # noqa: E731
@@ -724,7 +732,8 @@ class VolSurfaceService:
                     "degraded_mode": bool(v and v.get('degraded_mode')), "replay": view['replay'] if at else None, "atm": v["cone_iv"] if v else {}, "ex_event_rv": ex,
                     "event": vs.event_block(v["slices"], ev, now, hist_move) if v else {"status": "unavailable", "detail": "没有可用曲面"},
                     "vrp": {"overnight": diff(atm30, yz20), "overnight_ex": diff(atm30, (ex or {}).get("20d")), "intraday": diff(atm0["value"], gk),
-                            "atm_30d": atm30, "yz_20d": yz20, "atm_0dte": atm0, "gk_intraday": gk}})
+                            "atm_30d": atm30, "yz_20d": yz20, "atm_0dte": atm0, "gk_intraday": gk,
+                            **rv5, "vrp_intraday_5m": diff(near_iv, rv5["rv_5m"]), "iv_rv_ratio": iv_rv_ratio}})
 
     def micro_view(self, t: str, season: int = 15, at=None) -> dict:
         if at is not None:

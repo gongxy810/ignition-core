@@ -68,6 +68,33 @@ def test_daily_ohlc_rth_only_and_minute_gk():
     assert rv.vwap([{**b, "volume": None} for b in r])["status"] == "unavailable"  # SPX 无量
 
 
+def test_realized_5m_continuous_returns_and_jump():
+    continuous = rv.realized_5m(100 * np.exp(np.arange(8) * .001), 78)
+    assert continuous["jump_share"] == pytest.approx(0)
+    assert continuous["rv_5m"] == pytest.approx(math.sqrt(252 * 78) * .001)
+    assert continuous["bpv_5m"] == pytest.approx(continuous["rv_5m"] * math.sqrt(math.pi / 2))
+
+    returns = np.array([.001, .025, .001])
+    closes = 100 * np.exp(np.r_[0, np.cumsum(returns)])
+    regular = rv.realized_5m(closes, 78)
+    half = rv.realized_5m(closes, 42)
+    assert regular["rv_5m"] > regular["bpv_5m"]
+    assert regular["jump_5m"] > 0
+    assert regular["jump_share"] == pytest.approx(1 - (regular["bpv_5m"] / regular["rv_5m"])**2)
+    for key in ("rv_5m", "bpv_5m", "jump_5m"):
+        assert half[key] == pytest.approx(regular[key] * math.sqrt(42 / 78))
+    assert half["jump_share"] == pytest.approx(regular["jump_share"])
+    assert rv.realized_5m([100, 101], 78) is None
+    assert rv.realized_5m([100, 100, 100], 78) == dict.fromkeys(regular, 0.0)
+
+
+def test_completed_5m_closes_ignores_future_bars_and_does_not_bridge_gaps():
+    source = [{"time": i * 300, "close": float(i)} for i in (1, 3, 4, 5, 6, 7)]
+    assert rv.completed_5m_closes(source, 0, 1799, 78) == [3, 4, 5]
+    assert rv.completed_5m_closes(source, 0, 1800, 78) == [3, 4, 5, 6]
+    assert rv.completed_5m_closes(source, 0, 2100, 5) == [3, 4, 5]
+
+
 def test_em_block_matches_spec_approximations():
     S = F = 700.0
     tau, sig = 1 / 252, 0.18

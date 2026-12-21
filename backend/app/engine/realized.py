@@ -73,6 +73,44 @@ def minute_gk(bars: list[dict], last_n: int | None = None) -> float | None:
                         [b["close"] for b in r], periods_per_year=YEAR_MIN)
 
 
+def completed_5m_closes(bars: list[dict], rth_open: int, asof: int, session_bars: int) -> list[float]:
+    """Take the latest contiguous run of completed RTH five-minute closes."""
+    interval = 5 * 60
+    cutoff = min(asof, rth_open + session_bars * interval)
+    closes = {
+        b["time"]: b["close"] for b in bars
+        if rth_open < b["time"] <= cutoff and (b["time"] - rth_open) % interval == 0
+        and b["close"] is not None and math.isfinite(b["close"]) and b["close"] > 0
+    }
+    if not closes:
+        return []
+    end = max(closes)
+    result = []
+    while end in closes:
+        result.append(closes[end])
+        end -= interval
+    return result[::-1]
+
+
+def realized_5m(closes, session_bars: int) -> dict[str, float] | None:
+    """Annualize RV and bipower variation from completed five-minute RTH closes."""
+    prices = np.asarray(closes, dtype=float)
+    if prices.ndim != 1 or len(prices) < 3 or session_bars <= 0:
+        return None
+    if not np.isfinite(prices).all() or np.any(prices <= 0):
+        return None
+
+    returns = np.diff(np.log(prices))
+    n = len(returns)
+    periods_per_year = YEAR_DAYS * session_bars
+    rv_var = float(np.dot(returns, returns)) * periods_per_year / n
+    absolute = np.abs(returns)
+    bpv_var = (math.pi / 2) * float(np.dot(absolute[:-1], absolute[1:])) * periods_per_year / (n - 1)
+    jump_var = max(0.0, rv_var - bpv_var)
+    return {"rv_5m": math.sqrt(rv_var), "bpv_5m": math.sqrt(bpv_var), "jump_5m": math.sqrt(jump_var),
+            "jump_share": jump_var / rv_var if rv_var > 0 else 0.0}
+
+
 def cone(days: list[dict]) -> dict:
     """days：按日期升序的日线 [{day, open, high, low, close}]。当前值 + 1 年滚动分位。"""
     n_days = len(days)

@@ -19,7 +19,7 @@ from app.engine import realized as rv
 from app.engine import surface as sf
 from app.engine import vol_surface as vs
 from app.main import create_app
-from app.timeutil import ET
+from app.timeutil import ET, wall
 from tests.synth import Q, R, SIG0, chain_rows, make_chain
 
 NOW = datetime(2026, 12, 10, 11, 0, tzinfo=ET)
@@ -402,6 +402,45 @@ class OpenD:
 
     def request_history_kline(self, code, **kw):
         return 0, pd.DataFrame([{"time_key": r["day"] + " 00:00:00", **r} for r in daily()]), None
+
+
+def test_cone_vrp_adds_causal_five_minute_track_on_half_day():
+    from app.services.vol_surface_service import VolSurfaceService
+
+    now = datetime(2026, 11, 27, 9, 49, tzinfo=ET)
+    day = now.date().isoformat()
+    start = wall(now.replace(hour=9, minute=30))
+    closes = [100, 101, 106]
+    all_prices = [*closes, 1000]
+    bars = [{"time": start + (i + 1) * 300, **dict.fromkeys(("open", "high", "low", "close"), c)}
+            for i, c in enumerate(all_prices)]
+    daily = {"asof": "2026-11-25", "source": "test", "rows": [],
+             "cone": {"windows": {"20d": {"yz": .15, "status": "ok"}}}}
+    view = {"status": "ok", "at": now.isoformat(), "day": day, "cone_iv": {}, "replay": {},
+            "slices": [{"skew": {"atm_iv": .24}}], "atm_0dte": {"mode": "locked", "value": .20},
+            "term": {"tenors": {"30d": {"atm_iv": .30}}}}
+    svc = object.__new__(VolSurfaceService)
+    svc._daily = {"SPX": daily}
+    svc._cur = {"SPX": {"view": view, "at": now}}
+    svc._sess = {"SPX": 405}
+    svc._events = lambda _: []
+    svc.now_fn = lambda: now
+    svc.klines = types.SimpleNamespace(bars=lambda *_: bars)
+    svc.history = types.SimpleNamespace(get=lambda *_: (daily, None))
+    svc._at = lambda *_: (view, {"bars": bars})
+
+    expected = rv.realized_5m(closes, 42)
+    for asof in (None, now):
+        vrp = svc.cone_view("SPX", at=asof)["vrp"]
+        assert {key: vrp[key] for key in expected} == pytest.approx(expected)
+        assert vrp["vrp_intraday_5m"] == pytest.approx(.24 - expected["rv_5m"])
+        assert vrp["iv_rv_ratio"] == pytest.approx(2)
+        assert vrp["intraday"] == pytest.approx(.20 - vrp["gk_intraday"])
+        assert vrp["overnight"] == pytest.approx(.30 - .15)
+
+    daily["cone"]["windows"]["20d"]["yz"] = 0
+    too_early = svc.cone_view("SPX", at=now - timedelta(minutes=5))["vrp"]
+    assert all(too_early[key] is None for key in (*expected, "vrp_intraday_5m", "iv_rv_ratio"))
 
 
 def test_pick_strikes_keeps_near_money():
