@@ -77,10 +77,10 @@ const safeStorage = {
 };
 
 /** 订阅一个标的的 1m 序列（加载历史 + 实时推送），返回序列与版本号（变化即重渲染）。 */
-function useTickerSeries(ticker: string | null): TickerSeries | null {
+function useTickerSeries(ticker: string | null, visible: boolean): TickerSeries | null {
   const series = useMemo(() => (ticker ? marketData.get(ticker, hasVolume(ticker)) : null), [ticker]);
   useSyncExternalStore(
-    (cb) => (series ? series.onChange(cb) : () => {}),
+    (cb) => (visible && series ? series.onChange(cb) : () => {}),
     () => (series ? series.version : -1),
   );
   useEffect(() => {
@@ -270,12 +270,12 @@ export const VelaChart: React.FC<VelaChartProps> = ({ ticker, onTickerChange, pe
   }, [ticker]);
 
   // ---- K 线：图表要的市场 → 1m 序列 → 周期 / 时段 → provider ----
-  const series = useTickerSeries(demand?.ticker ?? null);
+  const series = useTickerSeries(demand?.ticker ?? null, visible);
   const version = series?.version ?? -1;
   const displayBars = useMemo(() => {
-    if (!demand || !series || series.ticker !== demand.ticker || !series.bars.length) return null;
+    if (!visible || !demand || !series || series.ticker !== demand.ticker || !series.bars.length) return null;
     return displayBarsFor(series.bars, demand.tf, demand.session);
-  }, [series, version, demand]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [series, version, demand, visible]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!visible || !demand || !displayBars) return;

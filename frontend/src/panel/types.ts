@@ -93,6 +93,7 @@ export interface SignalsResp {
 
 export interface FlowResp {
   ticker?: string;
+  published_at?: number;
   status: string; // ok | waiting | unavailable
   hiro?: { total_usd?: number; call_usd?: number; put_usd?: number; hiro_0dte_usd?: number; windows_usd?: Record<string, number | null> };
   tide?: { net?: number; ncp?: number; npp?: number };

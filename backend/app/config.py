@@ -126,7 +126,7 @@ class Settings(BaseSettings):
     STRUCTURE_KAPPA_DEFAULT: float = 1.2    # κ 回退值（ATM IV 样本未满 20 日时）
     STRUCTURE_LEVEL_WEIGHTS: str = ""       # ω_level 覆盖，例 "CW:1.5,PW:1.5"；规格未给数值，默认全部 1
     # ---- 规格 1.3 时空热力图（services/heatmap_service.py；全部本机计算，0 夜航社 units）----
-    FLOW_PANEL_PUSH_S: float = 1.0          # 规格 2.3 §4：对冲流面板采样点推送间隔
+    FLOW_PANEL_PUSH_S: float = 0.4          # 对冲流面板采样点推送间隔
     UOA_TICK_MS: int = 50                   # 规格 2.2 §4：50 ms 聚类窗口关闭后推送
     UOA_LATE_MS: int = 250                  # 上游行乱序余量（窗口关闭前多等）
     UOA_MIN_PREMIUM: float = 25_000.0       # 异动台展示门槛（单簇权利金）；低于门槛只计数
@@ -145,7 +145,7 @@ class Settings(BaseSettings):
     HEATMAP_STEP_MAP: str = "SPX:5,SPY:1,QQQ:1"  # 价格轴步长；未列出的标的取现价附近行权价间距的众数
     HEATMAP_SIGMAS: float = 3.0             # 价格轴半宽 = n × 日内隐含标准差
     HEATMAP_KEEP_DAYS: int = 3              # 分钟状态快照保留天数（峰值基准另存 40 日）
-    ORDERFLOW_PUBLISH_S: float = 1.0    # 规格 2.3 §4：每 1 秒推送
+    ORDERFLOW_PUBLISH_S: float = 0.4    # 订单流快照及主图末端增量推送间隔
     CHAIN_TERM_TARGETS_D: str = "30,60,90"  # module3-5 §1.6：额外拉取紧邻 30/60/90 天两侧的到期日（只占 OpenD 配额）
     EVENT_DATES: str = ""               # module3-5 §2/§5.3：事件日（YYYY-MM-DD，逗号分隔；AMC 财报填次一交易日）
     QUARANTINE_CONSERVATIVE: bool = False  # 规格 5.0：开盘隔离到 09:45

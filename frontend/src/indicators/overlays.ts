@@ -72,7 +72,7 @@ function storeDriven(build: (ctx: NativeIndicatorContext, inputs: Inputs) => voi
     let inputs: Inputs = {};
     let dirty = false;
     let offVis: (() => void) | null = null;
-    const compute = () => { if (ctx && running) build(ctx, inputs); };
+    const compute = () => { if (ctx && running && chartVisible()) build(ctx, inputs); };
     const schedule = () => {
       if (!chartVisible()) { dirty = true; return; }   // 主图被切走：不重算，切回时补一次
       if (raf) return;
@@ -84,7 +84,7 @@ function storeDriven(build: (ctx: NativeIndicatorContext, inputs: Inputs) => voi
         offVis = onChartVisible((v) => { if (v && dirty) { dirty = false; schedule(); } });
         compute();
       },
-      onBars: () => compute(),
+      onBars: schedule,
       onViewport: () => {},
       setInputs: (inp) => { inputs = (inp ?? {}) as Inputs; compute(); },
       suspend() { running = false; ctx?.pushData(undefined); },

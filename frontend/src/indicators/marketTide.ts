@@ -66,14 +66,15 @@ export function openTideSource(ticker: string, onChange: () => void): TideSource
     else { off?.(); off = null; }
   });
   const offItem = liveSocket.onItem((it) => {
-    if (it.type !== 'flowpanel' || it.ticker !== ticker) return;
-    if (it.day !== cur) { if (cur !== null && String(it.day) > cur) load(); return; }
+    if (!chartVisible() || it.type !== 'flowpanel' || it.ticker !== ticker) return;
+    if (it.day !== cur || !data) { if (cur === null || String(it.day) >= cur) load(); return; }
     const p = it.point as FlowPointMsg;
-    late.push(p);
+    if (inflight) late.push(p);
     if (data) { data = { ...data, series: mergePoint(data.series, p, false) }; onChange(); }
   });
+  const offStatus = liveSocket.onStatus(status => { if (status === 'open') load(); });
   const poll = window.setInterval(load, POLL_MS);
-  return { get: () => data, close() { dead = true; off?.(); offVis(); offItem(); window.clearInterval(poll); } };
+  return { get: () => data, close() { dead = true; off?.(); offVis(); offItem(); offStatus(); window.clearInterval(poll); } };
 }
 
 // ---------------- 载荷与绘制 ----------------
@@ -192,7 +193,7 @@ function createTide(): NativeIndicator {
   let src: TideSource | null = null; let srcTk = '';
   let offOpts: (() => void) | null = null;
   const compute = () => {
-    if (!ctx || !running) return;
+    if (!ctx || !running || !chartVisible()) return;
     const tk = tickerOf(ctx.symbol);
     if (tk !== srcTk || !src) { src?.close(); srcTk = tk; src = openTideSource(tk, schedule); }
     const data = src.get();
@@ -236,7 +237,7 @@ function createTide(): NativeIndicator {
   };
   return {
     start(c) { ctx = c; running = true; offOpts = onTideChange(schedule); compute(); },
-    onBars: () => compute(),
+    onBars: schedule,
     onViewport: () => {},
     setInputs: () => compute(),
     suspend() { running = false; ctx?.pushData(undefined); src?.close(); src = null; srcTk = ''; },

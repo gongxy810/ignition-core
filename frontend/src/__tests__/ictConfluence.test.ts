@@ -4,11 +4,24 @@ import { confScore, confSync, confluence, type Badge, type ConfDims } from '../i
 import { ceTouched, zone } from '../indicators/ictAio/structures';
 import { overlaps, placeOutside, type Rect } from '../indicators/ictAio/avoid';
 import { draw, visible, type Payload } from '../indicators/ictAio/render';
-import { compute } from '../indicators/ictAio/engine';
+import { compute, liveScene } from '../indicators/ictAio/engine';
 import { foreignLabels, publishLabels } from '../indicators/labelRegistry';
 
 const bar = (i: number, open = 100, high = 101, low = 99, close = 100) => ({ time: 1797413400 + i * 300, open, high, low, close });
 const base: ConfDims = { sweep: true, smt: true, ssmt: false, sync: false, fvg: false, cisd: true };
+
+it('keeps live range references while gating structures and events on the confirmed prefix', () => {
+  const bars = Array.from({ length: 20 }, (_, i) => bar(i));
+  const req = { ticker: 'SPX', tf: 5, peers: {}, settings: defaults };
+  const confirmed = compute({ ...req, bars })!;
+  const preview = compute({ ...req, bars: [...bars, bar(20, 110, 115, 109, 114)] })!;
+  const live = liveScene(preview, confirmed)!;
+  expect(live.bars).toHaveLength(21);
+  expect(live.sessions).toBe(preview.sessions);
+  for (const key of ['zones', 'cisds', 'sweeps', 'eq', 'events'] as const) {
+    expect(live[key]).toBe(confirmed[key]);
+  }
+});
 
 describe('共振维度对齐 Pine v21.2', () => {
   it('六维各 1 分；Sweep、SMT/SSMT、CISD 为必备项', () => {

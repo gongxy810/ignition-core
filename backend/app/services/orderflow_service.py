@@ -589,11 +589,14 @@ class OrderflowService:
             snap = self.engine.snapshot(t)
             if snap.get("status") != "ok":
                 continue
+            snap["published_at"] = time.time()
             with self._lock:
                 self._cache[t] = snap
             last = snap["series"][-1] if snap["series"] else None
             self.hub.publish_threadsafe(f"flow:{t}", {"type": "flow", "ticker": t, "hiro": snap["hiro"],
-                                                      "tide": snap["tide"], "point": last})
+                                                      "tide": snap["tide"], "point": last, "published_at": snap["published_at"],
+                                                      "tail": snap["series"][-2:],
+                                                      "hiro_tail": {key: rows[-2:] for key, rows in snap.get("hiro_ohlc", {}).items()}})
 
     def _warm_step(self) -> bool:
         """按需预热推进一页（工作线程）。返回 True = 还有活要干（主循环不阻塞等队列）。"""

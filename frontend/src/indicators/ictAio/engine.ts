@@ -7,6 +7,7 @@ export interface Level { i:number; price:number; high:boolean; text:string; sub:
 interface Pivot { high:boolean; i:number; price:number; rank:number; tf:number; peers:Peer; atr:number; swept:boolean }
 export interface SessionBox { start:number; end:number; top:number; bottom:number; name:string; color:string; session:boolean }
 export interface Request { bars:Bar[]; ticker:string; tf:number; peers:PeerBars; settings?:Settings; missing?:string[] }
+export interface LiveRequest extends Request { confirmedCount: number }
 const last=<T>(a:T[],n=1)=>a[a.length-n];
 const sign=(x:number)=>x>=2?1:x<=-2?-1:0;
 const sideKey=(h:boolean)=>h?'high':'low';
@@ -363,3 +364,16 @@ export function compute({bars:input,ticker,tf,peers,settings:s=defaults,missing=
     zones:fuseZones(zones,s,tf,slow.value,a5,a15,a60,q.day),po3:periods.filter(m=>m>=5&&tracks[m].cur).map(m=>({m,rows:[...tracks[m].closed,tracks[m].cur!]})),peers:[...active],missing:unavailable};
 }
 export type Scene=NonNullable<ReturnType<typeof compute>>;
+
+/** Only session ranges, opening references and current PO3 may use forming OHLC. */
+export function liveScene(preview: Scene | null, confirmed: Scene | null): Scene | null {
+  if (!preview || !confirmed) return confirmed;
+  return {
+    ...confirmed,
+    bars: preview.bars,
+    qs: preview.qs,
+    sessions: preview.sessions,
+    po3: preview.po3,
+    levels: [...confirmed.levels.filter(l => l.kind !== 'open'), ...preview.levels.filter(l => l.kind === 'open')],
+  };
+}
