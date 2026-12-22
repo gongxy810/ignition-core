@@ -134,10 +134,14 @@ def test_signal_outcomes_are_logged_once(setup, caplog):
     assert not any("FLOW_TURN_UP" in m for m in msgs)  # 早于开启时刻的信号不记
 
 
-def test_heartbeat_reports_signal_frames_when_names_empty(setup, caplog):
+def test_heartbeat_reports_signal_frames_when_names_empty(setup, caplog, monkeypatch):
     import asyncio
     from types import SimpleNamespace
+    from app.paper_trader import service as svc
     from app.paper_trader.service import PaperService
+
+    clock = [datetime(2026, 12, 21, 11, 0, tzinfo=ET)]
+    monkeypatch.setattr(svc, "datetime", SimpleNamespace(now=lambda tz=None: clock[0]))
 
     engine, now = setup
     engine.configure(enabled=True)
@@ -151,12 +155,15 @@ def test_heartbeat_reports_signal_frames_when_names_empty(setup, caplog):
     async def go():
         runs = await p._heartbeat(analytics, replay, sig, None)
         await p._heartbeat(analytics, replay, sig, runs)  # minute 没变 → 报停滞
+        clock[0] = datetime(2026, 12, 21, 17, 0, tzinfo=ET)
+        await p._heartbeat(analytics, replay, sig, runs)  # 收盘后：分钟循环本就不跑，不判定
 
     with caplog.at_level("INFO", logger="app.paper_trader.service"):
         asyncio.run(go())
     msgs = [r.getMessage() for r in caplog.records]
     assert "当日信号帧 1 条" in msgs[0] and "5.2_hiro_divergence" in msgs[0] and "在推进" in msgs[0]
     assert "停滞" in msgs[1]
+    assert "非交易时段不判定" in msgs[2]
 
 
 def test_signal_name_prefix_match():

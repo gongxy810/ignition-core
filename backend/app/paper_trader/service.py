@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, time as dtime
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
@@ -12,7 +12,7 @@ from typing import Literal
 from app.engine.flow_events import flow_events
 from app.timeutil import ET, wall_to_utc
 
-from .engine import Engine, Rejected, Snapshot, Strategy
+from .engine import Engine, Rejected, Snapshot, Strategy, session_end
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -101,12 +101,16 @@ class PaperService:
         latest = events[-1] if events else None
         by_src = {s: sum((e.get("source") or "module5") == s for e in events) for s in ("module5", "flow_marker")}
         age = f"{time.time() - latest['ts']:.0f} s 前" if latest and isinstance(latest.get("ts"), (int, float)) else "—"
+        now = datetime.now(ET)
+        end = session_end(now)
+        in_rth = bool(end) and now.time() >= dtime(9, 30) and now < end
         alive = last_runs is None or runs.get("minute") != last_runs.get("minute")
+        loop_state = ("在推进" if alive else "停滞（信号源断开？）") if in_rth else "非交易时段不判定"
         log.info("Paper Bot 心跳 %s：signal_names 留空 → 接受全部信号（来源 %s）；当日信号帧 %d 条 %s，最新 %s（%s）；"
                  "回放中=%s；analytics 分钟循环%s（runs=%s）",
                  t, ",".join(cfg["config"]["sources"]), len(events), by_src,
                  latest.get("signal") if latest else "无", age, replay.active(),
-                 "在推进" if alive else "停滞（信号源断开？）", runs)
+                 loop_state, runs)
         return runs
 
     def stop(self):
