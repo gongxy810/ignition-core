@@ -153,6 +153,8 @@ class Settings(BaseSettings):
     # 设 20 = 回到严格规格口径。历史不足 20 日时，
     # 5.1 / 5.3 / 5.4 用「临时基线」评估，触发记录带 provisional_baseline 标记；满 20 日自动恢复规格口径
     TOD_MIN_SAMPLES: int = 2
+    FLOW_ARCHIVE_ENABLED: bool = True       # 收盘后把 flow_live 旧日导出 parquet 并删库（services/flow_archive.py）
+    FLOW_LIVE_KEEP_DAYS: int = Field(default=3, ge=1)  # flow_live 保留最近几个交易日（含当日）
     # 阈值（默认 = 规格口径；.env 可临时放宽用于盘中观察，配合 scripts/backtest_module5_daily.py 逐步校准）
     SIG51_CANCEL_Z_MIN: float = 2.0     # 5.1 盘口（OTM 流动性）Z 下限，规格 2.0
     SIG53_CHEX_PCT: float = 80.0        # 5.3 CHEX$,15m 的 ToD 历史分位门槛，规格 P80

@@ -199,7 +199,7 @@ class IbkrProvider:
         months = self._months.get(ticker.upper()) or []
         if not months:
             raise ProviderError(f"IBKR {ticker} 无期权月份")
-        today = date.today().strftime("%Y%m%d")
+        today = datetime.now(ET).date().strftime("%Y%m%d")  # 美东日期，不随宿主机时区
         contracts: list[dict] = []
         for m in months[: self.CHAIN_MONTHS]:
             budget()

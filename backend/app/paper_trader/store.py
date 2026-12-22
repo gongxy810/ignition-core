@@ -49,3 +49,26 @@ class Store:
                 conn.execute("ALTER TABLE trades ADD COLUMN source TEXT NOT NULL DEFAULT 'module5'")
                 conn.execute("UPDATE trades SET source='manual' WHERE signal='manual_test'")
             conn.execute("CREATE INDEX IF NOT EXISTS trades_source ON trades(source, closed_at)")
+            # 两段止盈 / 账户风控（2026-12-22）：剩余张数、已实现盈亏、当前止损价、TP1 时刻、平仓报价来源
+            for col, ddl in (("qty_open", "INTEGER"), ("realized_usd", "REAL NOT NULL DEFAULT 0"), ("stop_price", "REAL"),
+                             ("tp1_at", "REAL"), ("exit_quote_source", "TEXT")):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE trades ADD COLUMN {col} {ddl}")
+            conn.execute("UPDATE trades SET qty_open=qty WHERE qty_open IS NULL AND closed_at IS NULL")
+            conn.execute("UPDATE trades SET stop_price=entry_price*(1-sl_pct/100.0) WHERE stop_price IS NULL AND closed_at IS NULL")
+            # 每一笔成交（开 / 部分平 / 平）：账户已实现盈亏、单日熔断都按它算
+            had_fills = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fills'").fetchone()
+            conn.execute("""CREATE TABLE IF NOT EXISTS fills (
+                id INTEGER PRIMARY KEY, trade_id INTEGER NOT NULL REFERENCES trades(id), at REAL NOT NULL,
+                side TEXT NOT NULL CHECK(side IN ('open','close')), qty INTEGER NOT NULL CHECK(qty > 0),
+                price REAL NOT NULL, pnl_usd REAL NOT NULL DEFAULT 0, reason TEXT NOT NULL, quote_source TEXT NOT NULL)""")
+            conn.execute("CREATE INDEX IF NOT EXISTS fills_at ON fills(at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS fills_trade ON fills(trade_id)")
+            if not had_fills:  # 旧库：把已有交易补成成交记录，账户权益从第一笔算起
+                conn.execute("""INSERT INTO fills(trade_id,at,side,qty,price,pnl_usd,reason,quote_source)
+                                SELECT id, entry_at, 'open', qty, entry_price, 0, 'open', 'legacy' FROM trades""")
+                conn.execute("""INSERT INTO fills(trade_id,at,side,qty,price,pnl_usd,reason,quote_source)
+                                SELECT id, closed_at, 'close', qty, COALESCE(exit_price, entry_price), COALESCE(pnl_usd, 0),
+                                       COALESCE(exit_reason, 'legacy'), 'legacy'
+                                FROM trades WHERE closed_at IS NOT NULL""")
+                conn.execute("UPDATE trades SET realized_usd=COALESCE(pnl_usd, 0), qty_open=0 WHERE closed_at IS NOT NULL")

@@ -103,7 +103,7 @@ def preprocess(chain: Chain, S: float, *, zero_dte_only: bool = False, today: da
     lnm = np.abs(np.log(chain.strike / S))
     far = lnm > LN_MONEYNESS_MAX
     if zero_dte_only:
-        today = today or date.today()
+        today = today or datetime.now(ET).date()  # 美东日期：宿主机时区（如 UTC 云主机）不影响 0DTE 判定
         is0 = np.array([e == today for e in chain.expiry], dtype=bool)
         far = far | (np.abs(chain.strike / S - 1.0) > ZERO_DTE_BAND)
     else:

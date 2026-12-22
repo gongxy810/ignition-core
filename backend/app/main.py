@@ -32,6 +32,7 @@ from app.feed.health import LeaderLease
 from app.ops.loop_monitor import GcKeeper, LoopMonitor
 from app.services.chain_service import ChainService
 from app.paper_trader.service import PaperService, router as paper_routes
+from app.paper_trader.quotes import opend_fetcher, settlement_spot
 from app.services.orderflow_service import OrderflowService, run_sweep_migration
 from app.services.spx_bars import IndexBarBuilder
 from app.services.spx_gap_fill import SpxGapFiller
@@ -41,6 +42,7 @@ from app.services.dealer_gex_service import DealerGexService, in_session
 from app.services.exposure_service import ExposureService
 from app.services.micro_service import MicroService
 from app.services.feed_watchdog import FLOW_LIMIT_S, KLINE_LIMIT_S, Channel, FeedWatchdog
+from app.services.flow_archive import FlowArchiver
 from app.services.kline_backfill import KlineBackfill
 from app.services.session_health import CORE as HEALTH_CORE, SessionHealth
 from app.services.heatmap_service import HeatmapService
@@ -56,9 +58,9 @@ from app.services.vendor_heatmap import VendorHeatmap
 from app.engine.vol_surface import parse_events
 from app.scanner.service import ScannerService
 from premarket_gex.service import PremarketService
-from app.timeutil import ET
+from app.timeutil import ET, wall
 from app.engine.clock import last_session_day
-from app.engine.flow_events import flow_events
+from app.engine.flow_events import live_flow_events
 from app.engine.heatmap_profile import heatmap_profile
 from app.engine.hiro_view import hiro_view
 from app.providers.base import ProviderError
@@ -376,8 +378,14 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
                                   heatmap=heatmap, time_sales=time_sales, uoa=uoa,
                                   flow_panel=flow_panel, vol=vol, vendor_heatmap=vendor_heatmap, micro=micro,
                                   watchdog=watchdog, session_health=session, premarket=premarket)
+        archiver = FlowArchiver(s, main_db, keep_days=s.FLOW_LIVE_KEEP_DAYS)
+        app.state.archiver = archiver
+        if start_sources and s.FLOW_ARCHIVE_ENABLED:
+            tasks.append(asyncio.create_task(archiver.run(), name="flow-archive"))
         paper = PaperService(s.data_root / "paper_trades.db", max(60, s.CHAIN_INTERVAL_S + 60))
         app.state.paper = paper
+        paper.engine.fetch_quotes = opend_fetcher(moomoo)          # 成交 / 盯市：≤ 15 s 的实时买卖价
+        paper.engine.underlying_close = settlement_spot(klines)    # 到期结算：标的常规时段收盘价
         chain.snapshot_listener = paper.on_snapshot
         if start_sources:
             tasks.append(asyncio.create_task(paper.run(analytics, replay, flow), name="paper-trader"))
@@ -406,6 +414,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
 
             # 1) 先断上游入口（不再产生新的逐笔流），2) 引擎线程排空 + 存快照 + 把剩余行送进写队列，
             # 3) 互不依赖的服务并行停止，4) 最后关库：写线程把队列一次事务排空 → TRUNCATE checkpoint
+            await step("archiver", archiver.stop)  # 先停归档：不再向写线程排删除批次
             await step("streams", streams.stop)
             await tstep("orderflow", flow.stop, timeout=None)
             if start_sources:
@@ -454,6 +463,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             "loop_lag_ms": a.lag.snapshot(),
             "warmup": {"flow": a.flow.snap_stats, "flow_core_ready": a.flow.core_ready.is_set()},
             "kline_backfill": a.backfill.state,
+            "flow_archive": getattr(app.state, "archiver", None) and app.state.archiver.state,
             "exposures": a.exposures.health(),
             "structure": a.structure.health(),
             "pressure_map": a.heatmap.health(),
@@ -865,7 +875,8 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
             from app.timeutil import wall_to_utc
             day = (r.get("terminal") or {}).get("day") or datetime.now(ET).date().isoformat()
             fe = [{"day": day, "ts": wall_to_utc(e["time"]) - 60, "detector": "flow_events", "signal": e["signal"],
-                   "payload": e} for e in await asyncio.to_thread(flow_events, snap.get("series") or [])]
+                   "payload": e} for e in await asyncio.to_thread(
+                       lambda: live_flow_events(snap.get("series") or [], wall(datetime.now(ET))))]
             r = {**r, "events": sorted([*(r.get("events") or []), *fe], key=lambda e: e["ts"])}
         return r
 

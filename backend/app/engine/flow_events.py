@@ -30,6 +30,17 @@ def _robust(x: np.ndarray) -> tuple[float, float]:
     return med, mad
 
 
+def closed_minutes(series: list[dict], now_wall: int) -> list[dict]:
+    """只留已走完的分钟（time = 分钟末挂钟秒 ≤ now_wall）。实时序列的最后一点是正在形成的分钟，
+    拿它算事件会「重绘」：分钟走完后事件可能消失。实时调用方先过这一层；回放（整日已收盘）不需要。"""
+    return [s for s in series if int(s["time"]) <= now_wall]
+
+
+def live_flow_events(series: list[dict], now_wall: int) -> list[dict]:
+    """实时口径的流向事件：先剔除正在形成的分钟，再算（/api/signals 实时分支用）。"""
+    return flow_events(closed_minutes(series, now_wall))
+
+
 def flow_events(series: list[dict], key: str = "hiro_usd") -> list[dict]:
     """返回 [{time(分钟末挂钟秒), signal, direction, z|peak, basis}]，按时间升序。"""
     if not series:

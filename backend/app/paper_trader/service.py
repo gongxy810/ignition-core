@@ -9,8 +9,8 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 from typing import Literal
 
-from app.engine.flow_events import flow_events
-from app.timeutil import ET, wall_to_utc
+from app.engine.flow_events import closed_minutes, flow_events
+from app.timeutil import ET, wall, wall_to_utc
 
 from .engine import Engine, Rejected, Snapshot, Strategy, session_end
 from .store import Store
@@ -27,12 +27,14 @@ class PaperService:
         self._ready = False
         self._ticker = None
         self._markers: dict[str, tuple[int, list]] = {}  # 标的 → (series 最后分钟, 流向事件)
+        self.quotes: dict = {}  # 合约代码 → quotes.Quote（持仓每 QUOTE_REFRESH_S 现拉一次）
 
     def flow_markers(self, flow, ticker):
         """主图同口径的流向事件（engine/flow_events，与 /api/signals 附加的 FLOW_* 一致），打 flow_marker 来源标签。
         只在 HIRO 分钟序列前进时重算（每分钟一次）。"""
         snap = flow.snapshot(ticker) if flow is not None else None
         series = (snap or {}).get("series") or [] if (snap or {}).get("status") == "ok" else []
+        series = closed_minutes(series, wall(datetime.now(ET)))  # 不用未走完的分钟（防重绘）
         if not series:
             return []
         last = int(series[-1]["time"])
@@ -63,6 +65,19 @@ class PaperService:
                 raise HTTPException(409, str(exc)) from exc
 
     HEARTBEAT_S = 60.0
+    QUOTE_REFRESH_S = 5.0  # OpenD 快照与链 / 扫描 / 曲面共享额度（约 60 次 / 30 s）：持仓每 5 s 一次 = 6 次 / 30 s
+
+    async def refresh_quotes(self):
+        """持仓合约现拉实时买卖价（OpenD 快照）。拉不到就保留旧值——过 15 s 引擎自然视为无报价。"""
+        fetch = self.engine.fetch_quotes
+        if fetch is None:
+            return
+        symbols = await self.call(self.engine.open_symbols)
+        if symbols:
+            self.quotes.update(await asyncio.to_thread(fetch, symbols))
+        live = set(symbols)
+        for k in [k for k in self.quotes if k not in live]:
+            del self.quotes[k]
 
     async def run(self, analytics, replay, flow=None):
         # 信号源说明：Paper Bot 不走 WS / 事件总线，而是每秒在进程内读 analytics.events（模块 5 检测器的触发记录）。
@@ -70,7 +85,7 @@ class PaperService:
         log.info("Paper Bot 信号源：module5 = 进程内 analytics.events（模块 5 检测器）；flow_marker = 主图流向事件 "
                  "FLOW_*（由实时 HIRO 序列按 engine/flow_events 计算，%s）。每 1 s 轮询；Flow Pulse 面板不是信号源",
                  "已接入" if flow is not None else "未接入：无 flow 服务")
-        last_beat, last_runs = 0.0, None
+        last_beat, last_runs, last_quote = 0.0, None, 0.0
         loop = asyncio.get_running_loop()
         while True:
             try:
@@ -80,7 +95,10 @@ class PaperService:
                     if t:
                         marks = await asyncio.to_thread(self.flow_markers, flow, t)
                         signals[t] = sorted([*signals.get(t, []), *marks[-24:]], key=lambda e: e["ts"])
-                await self.call(self.engine.tick, self.snapshots.copy(), signals)
+                if loop.time() - last_quote >= self.QUOTE_REFRESH_S:
+                    last_quote = loop.time()
+                    await self.refresh_quotes()
+                await self.call(self.engine.tick, self.snapshots.copy(), signals, self.quotes.copy())
                 if loop.time() - last_beat >= self.HEARTBEAT_S:
                     last_beat = loop.time()
                     last_runs = await self._heartbeat(analytics, replay, signals, last_runs)
@@ -186,10 +204,10 @@ async def stats(request: Request, source: Source | None = None):
 @router.post("/test-order")
 async def test_order(request: Request, order: Order):
     p = service(request)
-    return await p.call(p.engine.test_order, p.snapshots.copy(), order.right)
+    return await p.call(p.engine.test_order, p.snapshots.copy(), order.right, p.quotes.copy())
 
 
 @router.post("/close")
 async def close(request: Request, order: Close):
     p = service(request)
-    return await p.call(p.engine.manual_close, p.snapshots.copy(), order.trade_id)
+    return await p.call(p.engine.manual_close, p.snapshots.copy(), order.trade_id, p.quotes.copy())

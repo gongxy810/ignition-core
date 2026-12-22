@@ -5,7 +5,9 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from datetime import date
+from datetime import datetime
+
+from app.timeutil import ET
 
 WINDOW_S, MAX_CALLS = 30.5, 9
 CALL_TIMEOUT_S = 30.0   # 单次 OpenD 调用上限：无超时的同步调用卡死会连带占住限频锁，整条链刷新停更
@@ -50,7 +52,7 @@ def _state(ctx) -> _State:
 def option_chain(ctx, ok, code: str, expiry: str):
     """工作线程调用（可能等待额度）。合约列表按天缓存：同一到期日一天只请求一次。返回 (ret, df)。"""
     st = _state(ctx)
-    key = (date.today(), code, expiry)
+    key = (datetime.now(ET).date(), code, expiry)  # 美东日期：链缓存按交易日分组
     with st.lock:
         if key in st.cache:
             return ok, st.cache[key]

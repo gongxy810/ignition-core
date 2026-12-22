@@ -15,6 +15,11 @@ def row(price=2, *, bid=None, ask=None, delta=.3, strike=600, right="CALL", expi
             "bid_price": bid, "ask_price": ask}
 
 
+from app.paper_trader.quotes import Quote
+
+SYM = "2026-12-21:CALL:600"
+
+
 @pytest.fixture
 def setup(tmp_path):
     now = [datetime(2026, 12, 21, 10, 0, tzinfo=ET)]
@@ -29,46 +34,144 @@ def snap(now, *rows):
     return {"SPY": Snapshot(list(rows), now[0])}
 
 
+def live(now, bid, ask, symbol=SYM, age=1.0):
+    """≤ 15 s 的实时买卖价（OpenD 快照口径）。"""
+    return {symbol: Quote(bid, ask, now[0].timestamp() - age)}
+
+
+def opened(engine, now, bid=1.8, ask=2.2, **kw):
+    return engine.test_order(snap(now, row(99, bid=bid, ask=ask, **kw)), "CALL", live(now, bid, ask))
+
+
 def test_selector_delta_price_budget_and_missing_quotes(setup):
     _, now = setup
     today = now[0].date()
-    rows = [row(5, strike=599), row(2, delta=.31), row(1, delta=.5, strike=601),
-            row(1, expiry="2026-12-22"), row(1, right="PUT", delta=-.29)]
+    rows = [row(bid=4.9, ask=5.1, strike=599), row(bid=1.9, ask=2.1, delta=.31), row(bid=.9, ask=1.1, delta=.5, strike=601),
+            row(bid=.9, ask=1.1, expiry="2026-12-22"), row(bid=.9, ask=1.1, right="PUT", delta=-.29)]
     cfg = Strategy(budget_per_trade=400)
     assert select(rows, today, "CALL", cfg).strike == 600
     assert select(rows, today, "PUT", cfg).delta == -.29
     cfg = cfg.model_copy(update={"selection": "price", "target_price_min": .5, "target_price_max": 1.1})
     assert select(rows, today, "CALL", cfg).strike == 601
     assert select(rows, today, "CALL", cfg.model_copy(update={"budget_per_trade": 99})) is None
+    assert select(rows, today, "CALL", cfg, budget=99) is None
     assert quantity(29, .29) == 1
     assert quote_price(row(9, bid=1, ask=3)) == 2
-    assert quote_price(row(9, bid=0, ask=3)) == 9
+    assert quote_price(row(9, bid=0, ask=3)) is None      # 不再回退 last_price
+    assert quote_price(row(9)) is None                    # 只有 last_price → 不可选
     assert quote_price(row(9, bid=4, ask=3)) is None
 
 
-@pytest.mark.parametrize("mark,reason,pnl,roi,r", [(1.5, "sl", -100, -25, -1), (3, "tp", 200, 50, 2)])
-def test_mid_fills_sl_tp_and_stats(setup, mark, reason, pnl, roi, r):
+def test_mid_fill_and_hard_stop_with_gap(setup):
     engine, now = setup
-    trade = engine.test_order(snap(now, row(99, bid=1.8, ask=2.2)), "CALL")
-    assert (trade["entry_price"], trade["qty"], trade["cost"], trade["planned_rr"]) == (2, 2, 400, 2)
+    trade = opened(engine, now)
+    assert (trade["entry_price"], trade["qty"], trade["cost"], trade["planned_rr"], trade["stop_price"]) == (2, 2, 400, 2, 1.5)
     now[0] += timedelta(seconds=5)
-    engine.tick(snap(now, row(99, bid=mark - .1, ask=mark + .1)), {})
+    engine.tick({}, {}, live(now, 1.2, 1.4))  # 跳空穿过止损：按实时 mid 1.3 成交
     state = engine.state()
     assert not state["positions"]
-    history, stats = state["history"][0], state["stats"]
-    assert history["exit_price"] == pytest.approx(mark)
-    assert (history["exit_reason"], history["pnl_usd"], history["roi_pct"], history["realized_r"]) == (reason, pnl, roi, r)
-    assert stats["cumulative_pnl_usd"] == pnl
-    assert stats["win_rate_pct"] == (100 if pnl > 0 else 0)
+    h = state["history"][0]
+    assert (h["exit_reason"], h["exit_price"], h["exit_quote_source"]) == ("sl", pytest.approx(1.3), "live")
+    assert h["pnl_usd"] == pytest.approx(-140) and h["realized_r"] == pytest.approx(-1.4)
+    assert state["stats"]["cumulative_pnl_usd"] == pytest.approx(-140) and state["stats"]["win_rate_pct"] == 0
+    assert state["account"]["current_equity"] == pytest.approx(4860)
+
+
+def test_tp1_partial_then_tp2_at_breakeven(setup):
+    engine, now = setup
+    trade = opened(engine, now)
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 2.9, 3.1))  # TP1：floor(2×0.8)=1 张 @3，尾仓 1 张，止损锁到开仓价
+    pos = engine.state()["positions"][0]
+    assert (pos["qty_open"], pos["realized_usd"], pos["stop_price"]) == (1, 100, 2)
+    assert pos["tp1_at"] is not None and pos["unrealized_usd"] == pytest.approx(100)
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 2.05, 2.15))  # 2.1 > 保本：不动
+    assert engine.state()["positions"]
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 1.7, 1.9))  # 跳空到保本以下：TP2 按 mid 1.8 成交（方案 2，允许滑点）
+    h = engine.state()["history"][0]
+    assert h["exit_reason"] == "tp2" and h["pnl_usd"] == pytest.approx(100 - 20)
+    assert h["exit_price"] == pytest.approx(2.4)  # 出场 VWAP：(3 + 1.8) / 2
+    with engine.store.connection() as c:
+        fills = [tuple(r) for r in c.execute("SELECT side, qty, price, reason FROM fills WHERE trade_id=? ORDER BY id",
+                                             (trade["id"],))]
+    assert fills == [("open", 2, 2, "open"), ("close", 1, 3, "tp1"), ("close", 1, 1.8, "tp2")]
+
+
+def test_tp1_sizes_and_trailing_tail(setup):
+    engine, now = setup
+    engine.configure(Strategy(budget_per_trade=5000, trail_pct=10, tp_pct=25))
+    t = opened(engine, now, bid=.95, ask=1.05)  # 上限 12%×5000=600 → 6 张 @1
+    assert (t["qty"], t["cost"]) == (6, 600)
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 1.25, 1.25))  # TP1：floor(6×0.8)=4 张，留 2
+    pos = engine.state()["positions"][0]
+    assert pos["qty_open"] == 2 and pos["stop_price"] == pytest.approx(max(1, 1.25 * .9))
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 2, 2))  # 峰值 2 → 追踪止损 1.8
+    assert engine.state()["positions"][0]["stop_price"] == pytest.approx(1.8)
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 1.79, 1.79))
+    h = engine.state()["history"][0]
+    assert h["exit_reason"] == "tp2" and h["pnl_usd"] == pytest.approx(4 * 25 + 2 * 79)
+
+
+def test_tp1_single_contract_only_moves_stop(setup):
+    engine, now = setup
+    engine.configure(Strategy(budget_per_trade=250))
+    opened(engine, now)
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 3, 3))
+    pos = engine.state()["positions"][0]
+    assert (pos["qty_open"], pos["realized_usd"], pos["stop_price"]) == (1, 0, 2) and pos["tp1_at"]
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 2, 2))
+    h = engine.state()["history"][0]
+    assert (h["exit_reason"], h["pnl_usd"]) == ("tp2", 0)
+
+
+def test_open_requires_fresh_two_sided_tight_quote(setup):
+    engine, now = setup
+    chain = snap(now, row(bid=1.8, ask=2.2))
+    with pytest.raises(Rejected, match="实时报价"):
+        engine.test_order(chain, "CALL")                                   # 无实时报价、无拉取器
+    with pytest.raises(Rejected, match="实时报价"):
+        engine.test_order(chain, "CALL", live(now, 1.8, 2.2, age=20))     # 20 s 前：过期
+    with pytest.raises(Rejected, match="点差过宽"):
+        engine.test_order(chain, "CALL", live(now, 1.2, 2.8))             # 点差 80%
+    with pytest.raises(Rejected, match="双边"):
+        engine.test_order(chain, "CALL", live(now, 0, 2.2))
+    calls = []
+    engine.fetch_quotes = lambda codes: calls.append(codes) or live(now, 1.9, 2.1)
+    t = engine.test_order(chain, "CALL")                                   # 缓存没有 → 现拉
+    assert calls == [[SYM]] and t["entry_price"] == 2
+
+
+def test_position_cap_shrinks_with_equity_and_daily_breaker(setup):
+    engine, now = setup
+    engine.configure(Strategy(budget_per_trade=5000, cooldown_s=0))
+    t = opened(engine, now)
+    assert (t["qty"], t["cost"]) == (3, 600)  # 12% × 5000
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, .45, .55))  # 跳空：-450 > 6%×5000=300
+    acct = engine.state()["account"]
+    assert acct["current_equity"] == pytest.approx(4550) and acct["halted"]
+    with pytest.raises(Rejected, match="熔断"):
+        opened(engine, now)
+    now[0] = datetime(2026, 12, 22, 10, 0, tzinfo=ET)  # 次日：熔断解除，上限按新权益 12%×4550=546
+    t = engine.test_order(snap(now, row(bid=1.8, ask=2.2, expiry="2026-12-22")), "CALL",
+                          live(now, 1.8, 2.2, symbol="2026-12-22:CALL:600"))
+    assert t["qty"] == 2 and not engine.state()["account"]["halted"]
 
 
 def test_manual_zero_spread_concurrency_and_cooldown(setup):
     engine, now = setup
-    quotes = snap(now, row(bid=1.8, ask=2.2))
+    chain, quotes = snap(now, row(bid=1.8, ask=2.2)), live(now, 2, 2)
 
     def open_once():
         try:
-            return engine.test_order(quotes, "CALL")
+            return engine.test_order(chain, "CALL", quotes)
         except Rejected as exc:
             return str(exc)
 
@@ -76,43 +179,100 @@ def test_manual_zero_spread_concurrency_and_cooldown(setup):
         results = list(pool.map(lambda _: open_once(), range(8)))
     orders = [t for t in results if isinstance(t, dict)]
     assert len(orders) == 1
-    trade = engine.manual_close(quotes, orders[0]["id"])
-    assert trade["pnl_usd"] == 0
+    trade = engine.manual_close(chain, orders[0]["id"], quotes)
+    assert trade["pnl_usd"] == 0 and trade["exit_quote_source"] == "live"
     assert trade["exit_price"] == trade["entry_price"]
     assert "冷却" in open_once()
     now[0] += timedelta(seconds=300)
+    quotes = live(now, 2, 2)
     assert isinstance(open_once(), dict)
+
+
+def test_manual_close_without_quote_uses_last_mark(setup):
+    engine, now = setup
+    t = opened(engine, now)
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 2.3, 2.5))  # 盯市 2.4
+    now[0] += timedelta(minutes=3)
+    engine.fetch_quotes = lambda codes: {}   # OpenD 拉不到
+    out = engine.manual_close({}, t["id"], {})
+    assert (out["exit_reason"], out["exit_quote_source"], out["exit_price"]) == ("manual", "mark", pytest.approx(2.4))
+    assert out["pnl_usd"] == pytest.approx(80)
+
+
+def test_expiry_settlement_without_quote_intrinsic_then_unblocks(setup):
+    engine, now = setup
+    engine.underlying_close = lambda ticker, day: 603.25 if (ticker, day) == ("SPY", "2026-12-21") else None
+    opened(engine, now)
+    now[0] = datetime(2026, 12, 21, 16, 1, tzinfo=ET)
+    engine.tick({}, {})                      # 收盘后 1 分钟：等最后一根 K 线
+    assert engine.state()["positions"]
+    now[0] = datetime(2026, 12, 21, 16, 2, tzinfo=ET)
+    engine.tick({}, {})                      # 全天无实时报价 → 按收盘内在价值结算
+    h = engine.state()["history"][0]
+    assert (h["exit_reason"], h["exit_quote_source"], h["exit_price"]) == ("expired", "intrinsic", pytest.approx(3.25))
+    assert h["pnl_usd"] == pytest.approx(250)
+    now[0] = datetime(2026, 12, 22, 10, 0, tzinfo=ET)  # 唯一索引不再被占：次日能开新仓
+    t = engine.test_order(snap(now, row(bid=1.8, ask=2.2, expiry="2026-12-22")), "CALL",
+                          live(now, 1.8, 2.2, symbol="2026-12-22:CALL:600"))
+    assert t["symbol"] == "2026-12-22:CALL:600"
+
+
+def test_expiry_settlement_falls_back_to_last_mark_and_otm_put(setup):
+    engine, now = setup
+    t = engine.test_order(snap(now, row(bid=1.8, ask=2.2, right="PUT", delta=-.3)), "PUT",
+                          live(now, 1.8, 2.2, symbol="2026-12-21:PUT:600"))
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 2.3, 2.5, symbol="2026-12-21:PUT:600"))
+    now[0] = datetime(2026, 12, 23, 9, 0, tzinfo=ET)  # 机器停了两天：到期早已过去
+    engine.tick({}, {})                               # 无拉取器、无收盘价 → 最后盯市价
+    h = engine.state()["history"][0]
+    assert (h["id"], h["exit_reason"], h["exit_quote_source"], h["exit_price"]) == (t["id"], "expired", "mark", pytest.approx(2.4))
+    from app.paper_trader.engine import intrinsic
+    assert intrinsic("PUT", 600, 603) == 0 and intrinsic("PUT", 600, 590) == 10 and intrinsic("CALL", 600, 590) == 0
+
+
+def test_settlement_spot_requires_bar_near_close():
+    from types import SimpleNamespace
+    from app.paper_trader.quotes import settlement_spot
+    from app.timeutil import wall
+    close = wall(datetime(2026, 12, 21, 16, 0, tzinfo=ET))
+    full = [{"time": close - 60 * i, "close": 600 + i} for i in range(1, 30)][::-1] + [{"time": close + 60, "close": 1}]
+    spot = settlement_spot(SimpleNamespace(bars=lambda t, d: full))
+    assert spot("SPY", "2026-12-21") == 601                         # 15:59 那根，不取盘后
+    cut = settlement_spot(SimpleNamespace(bars=lambda t, d: [b for b in full if b["time"] < close - 900]))
+    assert cut("SPY", "2026-12-21") is None                         # 尾部缺 15 分钟 → 不当收盘价
+
+
+def test_forced_close_waits_for_live_quote_half_day(setup):
+    engine, now = setup
+    now[0] = datetime(2026, 11, 27, 12, 54, tzinfo=ET)
+    sym = "2026-11-27:CALL:600"
+    engine.test_order(snap(now, row(bid=1.8, ask=2.2, expiry="2026-11-27")), "CALL", live(now, 1.8, 2.2, symbol=sym))
+    now[0] += timedelta(minutes=1)
+    engine.tick({}, {})                                       # 到强平点但没有实时报价：不按旧价平
+    assert engine.state()["positions"]
+    engine.tick({}, {}, live(now, 2, 2, symbol=sym, age=3))
+    h = engine.state()["history"][0]
+    assert h["exit_reason"] == "eod" and h["exit_quote_at"] == now[0].timestamp() - 3
+    with pytest.raises(Rejected, match="强平"):
+        engine.test_order(snap(now, row(bid=1.8, ask=2.2, expiry="2026-11-27")), "CALL", live(now, 1.8, 2.2, symbol=sym))
 
 
 def test_trailing_stop_and_auto_distinct_event_receipts(setup):
     engine, now = setup
-    engine.configure(Strategy(trail_pct=10, tp_pct=100, cooldown_s=0), enabled=True)
+    engine.configure(Strategy(trail_pct=10, tp_pct=25, cooldown_s=0), enabled=True)
     now[0] += timedelta(minutes=1)
     event = {"ts": int(now[0].timestamp()), "signal": "bull", "payload": {"direction": "up"}}
-    engine.tick(snap(now, row()), {"SPY": [event]})
+    engine.tick(snap(now, row(bid=1.9, ask=2.1)), {"SPY": [event]}, live(now, 1.9, 2.1))
     assert len(engine.state()["positions"]) == 1
-    now[0] += timedelta(seconds=1)
-    engine.tick(snap(now, row(2.5)), {"SPY": [event]})
-    now[0] += timedelta(seconds=1)
-    engine.tick(snap(now, row(2.25)), {"SPY": [event]})
+    for px in (2.5, 3, 2.7):
+        now[0] += timedelta(seconds=1)
+        engine.tick(snap(now, row(bid=1.9, ask=2.1)), {"SPY": [event]}, live(now, px, px))
     state = engine.state()
-    assert not state["positions"]
-    assert state["history"][0]["exit_reason"] == "trail"
-
-
-def test_half_day_forced_close_uses_recent_in_session_quote(setup):
-    engine, now = setup
-    now[0] = datetime(2026, 11, 27, 12, 54, tzinfo=ET)
-    quotes = snap(now, row(expiry="2026-11-27"))
-    engine.test_order(quotes, "CALL")
-    now[0] += timedelta(minutes=1)
-    engine.tick({}, {})
-    state = engine.state()
-    assert not state["positions"]
-    assert state["history"][0]["exit_reason"] == "eod"
-    assert state["history"][0]["exit_quote_at"] == now[0].timestamp() - 60
-    with pytest.raises(Rejected, match="强平"):
-        engine.test_order(quotes, "CALL")
+    assert not state["positions"] and len(state["history"]) == 1  # 同一信号帧不重复开仓
+    assert state["history"][0]["exit_reason"] == "tp2"
+    assert state["history"][0]["pnl_usd"] == pytest.approx(50 + 70)
 
 
 def test_signal_outcomes_are_logged_once(setup, caplog):
@@ -188,11 +348,14 @@ def test_flow_marker_opens_tagged_trade_and_stats_split(setup):
     now[0] += timedelta(minutes=5)
     ev = _flow_event(now, lag=10)
     trade_snap = snap(now, row(99, bid=1.8, ask=2.2))
-    engine.tick(trade_snap, {"SPY": [{**ev, "ts": int(now[0].timestamp()) - 130, "confirmed_ts": int(now[0].timestamp()) - 10}]})
+    engine.tick(trade_snap, {"SPY": [{**ev, "ts": int(now[0].timestamp()) - 130, "confirmed_ts": int(now[0].timestamp()) - 10}]},
+                live(now, 1.8, 2.2))
     st = engine.state()
     assert st["positions"][0]["source"] == "flow_marker" and st["positions"][0]["signal"] == "FLOW_TURN_UP"
     now[0] += timedelta(seconds=5)
-    engine.tick(snap(now, row(99, bid=2.9, ask=3.1)), {})  # 止盈
+    engine.tick({}, {}, live(now, 2.9, 3.1))  # TP1
+    now[0] += timedelta(seconds=5)
+    engine.tick({}, {}, live(now, 1.9, 1.9))  # TP2
     st = engine.state(source="flow_marker")
     assert len(st["history"]) == 1 and st["stats"]["trades"] == 1
     assert st["stats_by_source"]["flow_marker"]["trades"] == 1 and st["stats_by_source"]["module5"]["trades"] == 0
@@ -210,7 +373,8 @@ def test_sources_switch_and_prefix_filter_gate_flow_markers(setup):
     m5 = {"ts": int(now[0].timestamp()) - 5, "signal": "GAMMA_SQUEEZE", "payload": {"direction": "up"}}
     engine.tick(snap(now, row(99, bid=1.8, ask=2.2)), {"SPY": [m5]})
     assert engine.state()["positions"] == []  # 只要 FLOW_*：模块 5 信号不开仓
-    engine.tick(snap(now, row(99, bid=1.8, ask=2.2)), {"SPY": [_flow_event(now, name="FLOW_EXTREME_UP", lag=10)]})
+    engine.tick(snap(now, row(99, bid=1.8, ask=2.2)), {"SPY": [_flow_event(now, name="FLOW_EXTREME_UP", lag=10)]},
+                live(now, 1.8, 2.2))
     assert engine.state()["positions"][0]["source"] == "flow_marker"
 
 
@@ -234,6 +398,10 @@ def test_old_database_gets_source_column(tmp_path):
     with sqlite3.connect(p) as c:
         assert c.execute("SELECT signal, source FROM trades ORDER BY id").fetchall() == [
             ("manual_test", "manual"), ("GAMMA", "module5")]
+        assert c.execute("SELECT side, count(*) FROM fills GROUP BY side ORDER BY side").fetchall() == [("close", 2), ("open", 2)]
+    Store(p).initialize(Strategy().model_dump_json())  # 再次初始化不重复补
+    with sqlite3.connect(p) as c:
+        assert c.execute("SELECT count(*) FROM fills").fetchone()[0] == 4
 
 
 def test_flow_markers_match_chart_events():

@@ -25,13 +25,11 @@ class Contract:
 
 
 def quote_price(row: dict) -> float | None:
+    """链快照行的双边中间价（只用于选合约；成交另取实时报价）。没有有效双边报价 → None，不回退 last_price。"""
     bid, ask = number(row.get("bid_price")), number(row.get("ask_price"))
     if bid is not None and ask is not None and 0 < bid <= ask:
         return float((Decimal(str(bid)) + Decimal(str(ask))) / 2)
-    if bid is not None and ask is not None and 0 < ask < bid:
-        return None
-    last = number(row.get("last_price"))
-    return last if last is not None and last > 0 else None
+    return None
 
 
 def contract(row: dict) -> Contract | None:
@@ -51,13 +49,14 @@ def quantity(budget: float, price: float) -> int:
     return int(Decimal(str(budget)) // (Decimal(str(price)) * 100))
 
 
-def select(rows, today: date, right: str, cfg) -> Contract | None:
+def select(rows, today: date, right: str, cfg, budget: float | None = None) -> Contract | None:
+    budget = cfg.budget_per_trade if budget is None else budget
     candidates = []
     for row in rows:
         if row.get("option_type") != right:
             continue
         c = contract(row)
-        if c is None or (c.expiry - today).days != cfg.dte or not quantity(cfg.budget_per_trade, c.price):
+        if c is None or (c.expiry - today).days != cfg.dte or not quantity(budget, c.price):
             continue
         if cfg.selection == "delta":
             if c.delta is None or not 0 < abs(c.delta) <= 1:

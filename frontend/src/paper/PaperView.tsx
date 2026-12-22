@@ -7,6 +7,7 @@ type Config = {
   target_delta: number; target_price_min: number; target_price_max: number; budget_per_trade: number;
   sl_pct: number; tp_pct: number; trail_pct: number | null; force_close_et: string;
   fill_mode: 'mid'; max_open_per_ticker: 1; cooldown_s: number; signal_names: string[]; sources: SignalSource[];
+  initial_equity: number; max_position_pct: number; daily_loss_limit_pct: number; tp1_fraction: number; max_spread_pct: number;
 };
 type SignalSource = 'module5' | 'flow_marker';
 type TradeSource = SignalSource | 'manual';
@@ -15,6 +16,12 @@ type Trade = {
   entry_at: number; entry_price: number; mark: number; mark_stale?: boolean; exit_price: number | null;
   closed_at: number | null; exit_reason: string | null; signal: string; source?: TradeSource;
   pnl_usd: number; roi_pct: number; planned_rr: number; realized_r: number;
+  qty_open?: number; realized_usd?: number; unrealized_usd?: number; stop_price?: number | null; tp1_at?: number | null;
+  exit_quote_source?: string | null;
+};
+type Account = {
+  initial_equity: number; current_equity: number; realized_pnl_usd: number; day_pnl_usd: number;
+  daily_loss_limit_usd: number; max_position_usd: number; halted: boolean;
 };
 type Stats = {
   trades: number; win_rate_pct: number | null; avg_planned_rr: number | null;
@@ -23,7 +30,7 @@ type Stats = {
 };
 type Snapshot = {
   config: Config; enabled: boolean; positions: Trade[]; history: Trade[]; stats: Stats;
-  stats_by_source?: Record<TradeSource, Stats>;
+  stats_by_source?: Record<TradeSource, Stats>; account?: Account;
 };
 
 /** 信号来源：module5 = 模块 5 检测器；flow_marker = 主图流向事件 FLOW_*；manual = 测试单。 */
@@ -49,7 +56,11 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
   return response.json();
 }
 
-const reasons: Record<string, string> = { manual: '手动', eod: '尾盘强平', sl: '止损', tp: '止盈', trail: '追踪止损' };
+const reasons: Record<string, string> = {
+  manual: '手动', eod: '尾盘强平', sl: '止损', tp: '止盈', trail: '追踪止损', tp1: '止盈 TP1', tp2: '尾仓 TP2', expired: '到期结算',
+};
+/** 平仓价来源：live = ≤15 s 实时报价；mark = 最后盯市价（无实时报价）；intrinsic = 到期按标的收盘内在价值。 */
+const exitSources: Record<string, string> = { mark: '按最后盯市价', intrinsic: '按收盘内在价值', legacy: '' };
 
 function TradeTable({ trades, onClose, busy = false }: { trades: Trade[]; onClose?: (id: number) => void; busy?: boolean }) {
   return <div className="paper-table"><table>
@@ -60,8 +71,11 @@ function TradeTable({ trades, onClose, busy = false }: { trades: Trade[]; onClos
       <tr key={t.id}>
         <td>{t.ticker} {t.expiry} {t.strike} {t.right}<small>{t.signal === 'manual_test' ? '手动测试' : t.signal}
           {t.source && t.source !== 'manual' ? ` · ${SOURCE_LABEL[t.source]}` : ''}</small></td>
-        <td>{et.format(t.entry_at * 1000)}</td><td>{t.qty}</td><td>{usd.format(t.cost)}</td>
-        <td>{decimal(t.entry_price)}</td><td>{decimal(onClose ? t.mark : t.exit_price)}{onClose && t.mark_stale ? ' · 报价过期' : ''}</td>
+        <td>{et.format(t.entry_at * 1000)}</td>
+        <td>{onClose && t.qty_open != null && t.qty_open !== t.qty ? `${t.qty_open} / ${t.qty}` : t.qty}</td><td>{usd.format(t.cost)}</td>
+        <td>{decimal(t.entry_price)}</td><td>{decimal(onClose ? t.mark : t.exit_price)}{onClose && t.mark_stale ? ' · 报价过期' : ''}
+          {onClose && t.stop_price != null && <small>{t.tp1_at ? '尾仓止损' : '止损'} {decimal(t.stop_price)}</small>}
+          {!onClose && t.exit_quote_source && exitSources[t.exit_quote_source] ? <small>{exitSources[t.exit_quote_source]}</small> : null}</td>
         <td className={t.pnl_usd >= 0 ? 'paper-positive' : 'paper-negative'}>{usd.format(t.pnl_usd)}</td>
         <td>{decimal(t.roi_pct, '%')}</td><td>{decimal(t.planned_rr, ':1')}</td><td>{decimal(t.realized_r, 'R')}</td>
         <td>{onClose ? <button type="button" disabled={busy} onClick={() => onClose(t.id)}>模拟平仓</button>
@@ -136,9 +150,16 @@ export function PaperView({ tickers }: { tickers: string[] }) {
   const num = (key: NumberKey, title: string, min: number, step = 1, max?: number) =>
     <label>{title}<input type="number" min={min} max={max} step={step} required={key !== 'trail_pct'}
       value={draft?.[key] ?? ''} onChange={e => change(key, key === 'trail_pct' && !e.target.value ? null : Number(e.target.value))} /></label>;
+  /** 后端存小数（0.12），界面按百分数（12）编辑。 */
+  type FractionKey = 'max_position_pct' | 'daily_loss_limit_pct' | 'tp1_fraction' | 'max_spread_pct';
+  /** 新字段只在后端配置里有时才显示（旧后端 extra=forbid：不能把它不认识的字段发回去）。 */
+  const pct = (key: FractionKey, title: string, max: number) => draft?.[key] != null &&
+    <label>{title}<input type="number" min={.01} max={max} step={.01} required
+      value={draft ? +(draft[key] * 100).toFixed(4) : ''} onChange={e => change(key, Number(e.target.value) / 100)} /></label>;
+  const account = snapshot?.account;
 
   return <main className="paper-page">
-    <header><div><h1>Paper Bot</h1><p>模拟期权交易 · 仅使用已有期权链快照</p></div>
+    <header><div><h1>Paper Bot</h1><p>模拟期权交易 · 期权链快照选合约 · 按 ≤15 s 实时买卖价成交</p></div>
       {snapshot && <button type="button" disabled={busy || (dirty && !snapshot.enabled)} onClick={() => void act(
         'enabled', 'PUT', { enabled: !snapshot.enabled }, snapshot.enabled ? '自动开仓已停止，持仓风控继续' : '自动开仓已启动',
       )}>{snapshot.enabled ? '停止自动开仓' : '启动自动开仓'}</button>}
@@ -159,10 +180,16 @@ export function PaperView({ tickers }: { tickers: string[] }) {
               <option value="delta">绝对 Delta</option><option value="price">期权价格区间</option></select></label>
             {draft.selection === 'delta' ? num('target_delta', '目标绝对 Delta', .01, .01, 1)
               : <>{num('target_price_min', '最低价格（美元）', .01, .01)}{num('target_price_max', '最高价格（美元）', .01, .01)}</>}
-            {num('budget_per_trade', '单笔预算（美元）', .01, .01)}
+            {draft.initial_equity != null && <label>初始资金（美元）<input type="number" min={1} step={.01} required
+              value={draft.initial_equity} onChange={e => change('initial_equity', Number(e.target.value))} /></label>}
+            {num('budget_per_trade', '单笔预算上限（美元）', .01, .01)}
+            {pct('max_position_pct', '单笔仓位上限（% 当前权益）', 100)}
+            {pct('daily_loss_limit_pct', '单日亏损熔断（% 当日起始权益）', 99.99)}
+            {pct('max_spread_pct', '开仓点差上限（% 中间价）', 200)}
             {num('sl_pct', '止损（%）', .01, .01, 99.99)}
-            {num('tp_pct', '止盈（%）', .01, .01)}
-            {num('trail_pct', '追踪止损（%，留空关闭）', .01, .01, 99.99)}
+            {num('tp_pct', 'TP1 止盈（%）', .01, .01)}
+            {pct('tp1_fraction', 'TP1 平仓比例（%，至少留 1 张）', 99.99)}
+            {num('trail_pct', 'TP2 尾仓追踪止损（%，留空 = 保本价）', .01, .01, 99.99)}
             {num('cooldown_s', '同信号冷却（秒）', 0, 1, 86400)}
             <label>0DTE 强平（ET）<input type="time" min="09:30" required value={draft.force_close_et}
               onChange={e => change('force_close_et', e.target.value)} /></label>
@@ -181,6 +208,14 @@ export function PaperView({ tickers }: { tickers: string[] }) {
           </footer>
         </form>
       </section>
+      {account && <section><h2>账户 <small className={account.halted ? 'paper-negative' : undefined}>
+        {account.halted ? '已触发单日亏损熔断：今日不再开新仓' : '风控正常'}</small></h2><dl className="paper-metrics">
+        {[['初始资金', usd.format(account.initial_equity)], ['当前权益', usd.format(account.current_equity)],
+          ['已实现盈亏', usd.format(account.realized_pnl_usd)],
+          ['今日盈亏（含浮动）', `${usd.format(account.day_pnl_usd)} / 熔断 ${usd.format(account.daily_loss_limit_usd)}`],
+          ['单笔仓位上限', usd.format(account.max_position_usd)]]
+          .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+      </section>}
       <section><h2>绩效汇总 <select aria-label="按信号来源筛选" value={source}
         onChange={e => { setPage(0); setSource(e.target.value as TradeSource | ''); }}>
         <option value="">全部来源</option>

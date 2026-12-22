@@ -372,6 +372,22 @@ class SqliteStore:
             if gated:
                 self._gate.release()
 
+    def checkpoint_truncate(self, drain_s: float = 1.0, busy_ms: int = 2000) -> tuple | None:
+        """TRUNCATE checkpoint（工作线程调用）：先挡住新读块、等现有读者退场，再回写全部 WAL 并把 -wal 截到 0。
+        写线程照常工作（TRUNCATE 只在回写末尾短暂等写锁，busy_ms 封顶）。返回 (busy, log, checkpointed)；拿不到锁时 busy=1。"""
+        gated = self._gate.drain(drain_s)
+        con = sqlite3.connect(self.path, isolation_level=None, timeout=busy_ms / 1000)
+        try:
+            con.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
+            r = tuple(con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+            self.stats.last_checkpoint, self.stats.last_checkpoint_at = r, time.time()
+            return r
+        finally:
+            con.close()
+            if gated:
+                self._gate.release()
+            self._note_wal()
+
     def _checkpoint_loop(self) -> None:
         due = time.monotonic() + self.checkpoint_interval_s
         while not self._stop_evt.wait(max(0.01, min(WAL_SAMPLE_S, due - time.monotonic()))):
