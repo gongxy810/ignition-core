@@ -3,6 +3,7 @@ import { api } from '../services/api';
 import { liveSocket } from '../services/ws';
 import { hiroQuery, onHiroChange } from '../indicators/hiro';
 import { chartVisible, onChartVisible } from '../chart/visibility';
+import { GAP_SEC, gapHealer } from '../chart/gapHeal';
 import { loadTerminal, retainPanel, saveTerminal } from './terminal';
 import type { EmResp, ExposuresResp, FeedHealthResp, FlowPoint, FlowResp, HiroViewPoint, LevelsResp, MocResp, SignalsResp, StructureResp } from './types';
 
@@ -159,12 +160,25 @@ export function usePanel(ticker: string): TickerPanel {
         && flow.published_at < current.published_at && flow.hiro_view?.mode === current.hiro_view?.mode
         && flow.hiro_view?.next_expiry === current.hiro_view?.next_expiry
         && flow.hiro_view?.all_trades === current.hiro_view?.all_trades) return;
-      panelStore.patch(ticker, { flow: latest ? mergeLiveFlow(flow, latest) ?? flow : flow });
+      const merged = latest ? mergeLiveFlow(flow, latest) ?? flow : flow;
+      panelStore.patch(ticker, { flow: merged });
+      // 补拉后仍有 > 2 分钟断档（后端回补可能还没完成）：同一缺口 60 s 后再补一次，最多 2 次
+      if (merged?.status === 'ok' && !merged.replay
+        && gapHealer.shouldHeal(`hiro:${ticker}`, (merged.series ?? []).map(p => p.time))) {
+        window.setTimeout(() => { if (alive) void loadFlow(); }, 60_000);
+      }
     };
     const offItem = liveSocket.onItem(it => {
       if (!chartVisible() || it.ticker !== ticker || it.type !== 'flow' || !Array.isArray(it.tail) || !it.hiro_tail) return;
       latest = it as unknown as FlowTail;
       const prev = panelStore.get(ticker).flow;
+      // 新推送与本地最后一点之间隔了 > 2 分钟（WS / 后端重启期间漏收）：不拼接，整段重拉历史
+      const prevEnd = lastOf(prev?.series)?.time, tailStart = latest.tail[0]?.time;
+      if (prevEnd !== undefined && tailStart !== undefined && tailStart - prevEnd > GAP_SEC && !loading
+        && gapHealer.shouldHeal(`hiro-tail:${ticker}`, [prevEnd, tailStart])) {
+        void loadFlow();
+        return;
+      }
       const flow = mergeLiveFlow(prev, latest);
       if (flow) { if (flow !== prev) panelStore.patch(ticker, { flow }); }
       else if (!loading) void loadFlow();

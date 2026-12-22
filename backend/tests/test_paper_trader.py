@@ -113,3 +113,47 @@ def test_half_day_forced_close_uses_recent_in_session_quote(setup):
     assert state["history"][0]["exit_quote_at"] == now[0].timestamp() - 60
     with pytest.raises(Rejected, match="强平"):
         engine.test_order(quotes, "CALL")
+
+
+def test_signal_outcomes_are_logged_once(setup, caplog):
+    engine, now = setup
+    engine.configure(enabled=True)
+    now[0] += timedelta(minutes=5)
+    ts = int(now[0].timestamp())
+    signals = {"SPY": [
+        {"ts": ts - 600, "signal": "FLOW_TURN_UP", "payload": {"direction": "up"}},      # 过时
+        {"ts": ts - 10, "signal": "no_dir", "payload": {}},                               # 无方向
+        {"ts": ts - 10, "signal": "5.1_gamma_squeeze", "payload": {"direction": "up"}},   # 无链快照 → 拒绝
+    ]}
+    with caplog.at_level("INFO", logger="app.paper_trader.engine"):
+        engine.tick({}, signals)
+        engine.tick({}, signals)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert sum("no_dir" in m and "无方向" in m for m in msgs) == 1
+    assert sum("5.1_gamma_squeeze" in m and "拒绝开仓" in m for m in msgs) == 1
+    assert not any("FLOW_TURN_UP" in m for m in msgs)  # 早于开启时刻的信号不记
+
+
+def test_heartbeat_reports_signal_frames_when_names_empty(setup, caplog):
+    import asyncio
+    from types import SimpleNamespace
+    from app.paper_trader.service import PaperService
+
+    engine, now = setup
+    engine.configure(enabled=True)
+    p = PaperService.__new__(PaperService)
+    p.engine, p._ready, p._lane = engine, True, asyncio.Lock()
+    p._pool = ThreadPoolExecutor(max_workers=1)
+    analytics = SimpleNamespace(runs={"minute": 3})
+    replay = SimpleNamespace(active=lambda: False)
+    sig = {"SPY": [{"ts": int(now[0].timestamp()), "signal": "5.2_hiro_divergence"}]}
+
+    async def go():
+        runs = await p._heartbeat(analytics, replay, sig, None)
+        await p._heartbeat(analytics, replay, sig, runs)  # minute 没变 → 报停滞
+
+    with caplog.at_level("INFO", logger="app.paper_trader.service"):
+        asyncio.run(go())
+    msgs = [r.getMessage() for r in caplog.records]
+    assert "当日信号帧 1 条" in msgs[0] and "5.2_hiro_divergence" in msgs[0] and "在推进" in msgs[0]
+    assert "停滞" in msgs[1]

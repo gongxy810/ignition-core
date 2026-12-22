@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from typing import Literal
@@ -12,6 +13,9 @@ from app.timeutil import ET
 
 from .selector import contract, quantity, select
 from .stats import money, outcome, summary
+
+
+log = logging.getLogger(__name__)
 
 
 class Strategy(BaseModel):
@@ -71,6 +75,16 @@ def threshold(price, base, pct, *, up=False):
 class Engine:
     def __init__(self, store, max_age_s, now=lambda: datetime.now(ET)):
         self.store, self.max_age_s, self.now = store, max_age_s, now
+        self._noted: set[tuple] = set()  # 已记过日志的 (标的, 信号, ts)：每个信号帧的处理结果只记一次
+
+    def _note(self, ticker, name, ts, outcome):
+        key = (ticker, name, ts)
+        if key in self._noted:
+            return
+        if len(self._noted) > 4096:
+            self._noted.clear()
+        self._noted.add(key)
+        log.info("Paper Bot 信号 %s %s @%s：%s", ticker, name, ts, outcome)
 
     @staticmethod
     def _settings(conn):
@@ -204,18 +218,28 @@ class Engine:
                 ts, name = event.get("ts"), event.get("signal")
                 direction = (event.get("payload") or {}).get("direction")
                 if not isinstance(ts, int) or not name or direction not in ("up", "down"):
+                    self._note(cfg.ticker, name, ts, f"跳过：无方向（direction={direction!r}）")
                     continue
-                if ts < enabled_at or not 0 <= now.timestamp() - ts <= 90 or (cfg.signal_names and name not in cfg.signal_names):
+                if cfg.signal_names and name not in cfg.signal_names:
+                    continue
+                if ts < enabled_at:
+                    continue
+                age = now.timestamp() - ts
+                if not 0 <= age <= 90:
+                    self._note(cfg.ticker, name, ts, f"跳过：信号已过时 {age:.0f} s（> 90 s）")
                     continue
                 right = "CALL" if direction == "up" else "PUT"
                 if cfg.right != "AUTO" and cfg.right != right:
+                    self._note(cfg.ticker, name, ts, f"跳过：方向 {right} 与设置 {cfg.right} 不符")
                     continue
                 receipt = conn.execute("INSERT OR IGNORE INTO signal_receipts VALUES(?,?,?)", (cfg.ticker, name, ts))
                 if not receipt.rowcount:
                     continue
                 try:
-                    self._open(conn, cfg, snapshots, right, name, now)
-                except Rejected:
+                    order = self._open(conn, cfg, snapshots, right, name, now)
+                    self._note(cfg.ticker, name, ts, f"开仓 {order['symbol']} ×{order['qty']} @ {order['entry_price']}")
+                except Rejected as exc:
+                    self._note(cfg.ticker, name, ts, f"拒绝开仓：{exc}")
                     continue
 
     def state(self, limit=100, offset=0):

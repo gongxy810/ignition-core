@@ -2,6 +2,7 @@ import { loadSync } from '../scanner/premarket/model';
 import { registerNativeIndicator, registerRendererLayer, stableSeriesId } from '@luxalgo/vela/plugin';
 import type { NativeIndicator, NativeIndicatorContext, RendererLayerArgs } from '@luxalgo/vela/plugin';
 import { etWallSecToUtcMs } from '../chart/ignitionProvider';
+import { GAP_SEC } from '../chart/gapHeal';
 import { tickerOf } from '../chart/marketStore';
 import { panelStore } from '../panel/panelStore';
 import { chartVisible, onChartVisible } from '../chart/visibility';
@@ -494,13 +495,15 @@ function renderFlowLines(g: CanvasRenderingContext2D, a: RendererLayerArgs, d: F
       if (last && l.tag) tags.push({ y: Yv(last[1].c), text: fmtHiro(last[1].c), color: l.color });
       return;
     }
-    const xy = l.pts.map(([t, v]) => [X(t), v] as [number, number]).filter(([x]) => inView(x));
+    // 第三列 = 与上一点的间隔 > 2 分钟（重启 / 断线缺口）：在此抬笔，不画跨缺口的假斜线
+    const xy = l.pts.map(([t, v], j) => [X(t), v, j > 0 && t - l.pts[j - 1][0] > GAP_SEC * 1000] as [number, number, boolean])
+      .filter(([x]) => inView(x));
     if (xy.length < 2) return;
     g.strokeStyle = `${l.color}CC`;
     g.lineWidth = 1.4;
     g.setLineDash(l.dash);
     g.beginPath();
-    xy.forEach(([x, v], j) => (j ? g.lineTo(x, Yv(v)) : g.moveTo(x, Yv(v))));
+    xy.forEach(([x, v, gap], j) => (j && !gap ? g.lineTo(x, Yv(v)) : g.moveTo(x, Yv(v))));
     g.stroke();
     const [lx, lv] = xy[xy.length - 1];
     if (l.tag) tags.push({ y: Yv(lv), text: fmtHiro(lv), color: l.color });

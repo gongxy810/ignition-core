@@ -2,6 +2,7 @@ import type { ApiBar, CandleBar } from './types';
 import { aggregateCoarse, etWallSecToUtcMs } from './ignitionProvider';
 import { normVelaTf, type VelaSession } from './marketStore';
 import { api } from '../services/api';
+import { gapHealer } from './gapHeal';
 
 /**
  * 1m K 线模型（无公式，纯数据搬运）：每个标的 = 最近若干交易日的 /api/klines 历史 + /ws `bar:{T}` 实时 upsert。
@@ -92,6 +93,7 @@ export class TickerSeries {
         // 加载期间已到的实时 K 线以实时为准
         this.bars = upsertBars(hist.sort((a, b) => a.time - b.time), this.bars);
         this.status = this.bars.length ? 'ready' : 'empty';
+        this.healGaps();
       } catch (e) {
         if ((e as Error).name === 'AbortError') { this.loading = null; this.status = 'idle'; return; }
         this.status = 'error';
@@ -148,6 +150,17 @@ export class TickerSeries {
     return fresh.length;
   }
 
+  /** 最近一日常规时段内相邻 K 线间隔 > 2 分钟（重启 / 断线留下的缺口）→ 重取该日一次（每个缺口最多 2 次）。 */
+  private healGaps(): void {
+    const last = this.bars[this.bars.length - 1];
+    if (!last || this.status === 'loading') return;
+    const day = Math.floor(last.time / 86400);
+    const times: number[] = [];
+    for (let i = this.bars.length - 1; i >= 0 && Math.floor(this.bars[i].time / 86400) === day; i--) times.push(this.bars[i].time);
+    times.reverse();
+    if (gapHealer.shouldHeal(`kline:${this.ticker}`, times)) void this.reloadDay(new Date(day * 86_400_000).toISOString().slice(0, 10));
+  }
+
   applyLive(raw: ApiBar): void {
     const b = normalizeApiBar(raw, this.hasVolume);
     if (!b) return;
@@ -171,6 +184,7 @@ export class TickerSeries {
     this.eventMs = raw.event_ms ?? -Infinity;
     if (last && sameBar(last, b)) return;
     this.bars = upsertBars(this.bars, [b]);
+    this.healGaps();
     // 历史还没到：先并入、不通知。否则图表会按这一根建视窗，历史到达后仍停在一两根的放大状态
     if (this.status === 'loading') return;
     this.status = 'ready';
