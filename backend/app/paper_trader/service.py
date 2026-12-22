@@ -1,12 +1,16 @@
 import asyncio
 import logging
 import time
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 from typing import Literal
+
+from app.engine.flow_events import flow_events
+from app.timeutil import ET, wall_to_utc
 
 from .engine import Engine, Rejected, Snapshot, Strategy
 from .store import Store
@@ -21,6 +25,26 @@ class PaperService:
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="paper-trader")
         self._lane = asyncio.Lock()
         self._ready = False
+        self._ticker = None
+        self._markers: dict[str, tuple[int, list]] = {}  # 标的 → (series 最后分钟, 流向事件)
+
+    def flow_markers(self, flow, ticker):
+        """主图同口径的流向事件（engine/flow_events，与 /api/signals 附加的 FLOW_* 一致），打 flow_marker 来源标签。
+        只在 HIRO 分钟序列前进时重算（每分钟一次）。"""
+        snap = flow.snapshot(ticker) if flow is not None else None
+        series = (snap or {}).get("series") or [] if (snap or {}).get("status") == "ok" else []
+        if not series:
+            return []
+        last = int(series[-1]["time"])
+        cached = self._markers.get(ticker)
+        if cached and cached[0] == last:
+            return cached[1]
+        day = datetime.fromtimestamp(wall_to_utc(last), ET).date().isoformat()
+        out = [{"day": day, "ts": wall_to_utc(e["time"]) - 60, "confirmed_ts": wall_to_utc(e["time"]),
+                "detector": "flow_events", "signal": e["signal"], "source": "flow_marker", "payload": e}
+               for e in flow_events(series)]
+        self._markers[ticker] = (last, out)
+        return out
 
     def on_snapshot(self, ticker, rows, at):
         self.snapshots[ticker] = Snapshot(rows, at)
@@ -40,16 +64,22 @@ class PaperService:
 
     HEARTBEAT_S = 60.0
 
-    async def run(self, analytics, replay):
+    async def run(self, analytics, replay, flow=None):
         # 信号源说明：Paper Bot 不走 WS / 事件总线，而是每秒在进程内读 analytics.events（模块 5 检测器的触发记录）。
         # 主图上的「流向事件」(FLOW_*) 由 /api/signals 请求时现算附加，Flow Pulse 是单独面板——二者都不进 analytics.events。
-        log.info("Paper Bot 信号源：进程内 analytics.events（模块 5 检测器），每 1 s 轮询；"
-                 "主图流向事件 FLOW_* 与 Flow Pulse 不在此源内")
+        log.info("Paper Bot 信号源：module5 = 进程内 analytics.events（模块 5 检测器）；flow_marker = 主图流向事件 "
+                 "FLOW_*（由实时 HIRO 序列按 engine/flow_events 计算，%s）。每 1 s 轮询；Flow Pulse 面板不是信号源",
+                 "已接入" if flow is not None else "未接入：无 flow 服务")
         last_beat, last_runs = 0.0, None
         loop = asyncio.get_running_loop()
         while True:
             try:
                 signals = {} if replay.active() else {t: events[-24:] for t, events in tuple(analytics.events.items())}
+                if not replay.active() and flow is not None:
+                    t = self._ticker
+                    if t:
+                        marks = await asyncio.to_thread(self.flow_markers, flow, t)
+                        signals[t] = sorted([*signals.get(t, []), *marks[-24:]], key=lambda e: e["ts"])
                 await self.call(self.engine.tick, self.snapshots.copy(), signals)
                 if loop.time() - last_beat >= self.HEARTBEAT_S:
                     last_beat = loop.time()
@@ -62,17 +92,20 @@ class PaperService:
     async def _heartbeat(self, analytics, replay, signals, last_runs):
         """自动开仓开着且 signal_names 留空（= 接受任何信号）时，每分钟记一条：确认信号帧确实在进来、来源是否还在更新。"""
         cfg = await self.call(self.engine.configure)
+        self._ticker = cfg["config"]["ticker"]
         runs = dict(getattr(analytics, "runs", {}) or {})
         if not cfg["enabled"] or cfg["config"]["signal_names"]:
             return runs
         t = cfg["config"]["ticker"]
         events = signals.get(t, [])
         latest = events[-1] if events else None
+        by_src = {s: sum((e.get("source") or "module5") == s for e in events) for s in ("module5", "flow_marker")}
         age = f"{time.time() - latest['ts']:.0f} s 前" if latest and isinstance(latest.get("ts"), (int, float)) else "—"
         alive = last_runs is None or runs.get("minute") != last_runs.get("minute")
-        log.info("Paper Bot 心跳 %s：signal_names 留空 → 接受全部信号；当日信号帧 %d 条，最新 %s（%s）；"
+        log.info("Paper Bot 心跳 %s：signal_names 留空 → 接受全部信号（来源 %s）；当日信号帧 %d 条 %s，最新 %s（%s）；"
                  "回放中=%s；analytics 分钟循环%s（runs=%s）",
-                 t, len(events), latest.get("signal") if latest else "无", age, replay.active(),
+                 t, ",".join(cfg["config"]["sources"]), len(events), by_src,
+                 latest.get("signal") if latest else "无", age, replay.active(),
                  "在推进" if alive else "停滞（信号源断开？）", runs)
         return runs
 
@@ -119,10 +152,14 @@ async def enabled(request: Request, switch: Switch):
     return await p.call(p.engine.configure, None, switch.enabled)
 
 
+Source = Literal["module5", "flow_marker", "manual"]
+
+
 @router.get("/state")
-async def state(request: Request, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+async def state(request: Request, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
+                source: Source | None = None):
     p = service(request)
-    return await p.call(p.engine.state, limit, offset)
+    return await p.call(p.engine.state, limit, offset, source)
 
 
 @router.get("/positions")
@@ -131,13 +168,15 @@ async def positions(request: Request):
 
 
 @router.get("/history")
-async def history(request: Request, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
-    return (await state(request, limit, offset))["history"]
+async def history(request: Request, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
+                  source: Source | None = None):
+    return (await state(request, limit, offset, source))["history"]
 
 
 @router.get("/stats")
-async def stats(request: Request):
-    return (await state(request, 1, 0))["stats"]
+async def stats(request: Request, source: Source | None = None):
+    s = await state(request, 1, 0, source)
+    return {**s["stats"], "by_source": s["stats_by_source"]}
 
 
 @router.post("/test-order")

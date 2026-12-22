@@ -6,12 +6,14 @@ type Config = {
   ticker: string; right: 'AUTO' | 'CALL' | 'PUT'; dte: number; selection: 'delta' | 'price';
   target_delta: number; target_price_min: number; target_price_max: number; budget_per_trade: number;
   sl_pct: number; tp_pct: number; trail_pct: number | null; force_close_et: string;
-  fill_mode: 'mid'; max_open_per_ticker: 1; cooldown_s: number; signal_names: string[];
+  fill_mode: 'mid'; max_open_per_ticker: 1; cooldown_s: number; signal_names: string[]; sources: SignalSource[];
 };
+type SignalSource = 'module5' | 'flow_marker';
+type TradeSource = SignalSource | 'manual';
 type Trade = {
   id: number; ticker: string; right: string; strike: number; expiry: string; qty: number; cost: number;
   entry_at: number; entry_price: number; mark: number; mark_stale?: boolean; exit_price: number | null;
-  closed_at: number | null; exit_reason: string | null; signal: string;
+  closed_at: number | null; exit_reason: string | null; signal: string; source?: TradeSource;
   pnl_usd: number; roi_pct: number; planned_rr: number; realized_r: number;
 };
 type Stats = {
@@ -19,7 +21,13 @@ type Stats = {
   avg_realized_r: number | null; profit_factor: number | null; gross_profit: number;
   cumulative_pnl_usd: number; cumulative_roi_pct: number | null;
 };
-type Snapshot = { config: Config; enabled: boolean; positions: Trade[]; history: Trade[]; stats: Stats };
+type Snapshot = {
+  config: Config; enabled: boolean; positions: Trade[]; history: Trade[]; stats: Stats;
+  stats_by_source?: Record<TradeSource, Stats>;
+};
+
+/** 信号来源：module5 = 模块 5 检测器；flow_marker = 主图流向事件 FLOW_*；manual = 测试单。 */
+const SOURCE_LABEL: Record<TradeSource, string> = { module5: '模块 5', flow_marker: '流向事件 FLOW_*', manual: '手动测试' };
 
 const PAGE = 50;
 const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? '';
@@ -50,7 +58,8 @@ function TradeTable({ trades, onClose, busy = false }: { trades: Trade[]; onClos
       .map(title => <th key={title} scope="col">{title}</th>)}</tr></thead>
     <tbody>{trades.length === 0 ? <tr><td colSpan={11}>暂无记录</td></tr> : trades.map(t =>
       <tr key={t.id}>
-        <td>{t.ticker} {t.expiry} {t.strike} {t.right}<small>{t.signal === 'manual_test' ? '手动测试' : t.signal}</small></td>
+        <td>{t.ticker} {t.expiry} {t.strike} {t.right}<small>{t.signal === 'manual_test' ? '手动测试' : t.signal}
+          {t.source && t.source !== 'manual' ? ` · ${SOURCE_LABEL[t.source]}` : ''}</small></td>
         <td>{et.format(t.entry_at * 1000)}</td><td>{t.qty}</td><td>{usd.format(t.cost)}</td>
         <td>{decimal(t.entry_price)}</td><td>{decimal(onClose ? t.mark : t.exit_price)}{onClose && t.mark_stale ? ' · 报价过期' : ''}</td>
         <td className={t.pnl_usd >= 0 ? 'paper-positive' : 'paper-negative'}>{usd.format(t.pnl_usd)}</td>
@@ -71,6 +80,7 @@ export function PaperView({ tickers }: { tickers: string[] }) {
   const [loadError, setLoadError] = useState('');
   const [notice, setNotice] = useState('');
   const [page, setPage] = useState(0);
+  const [source, setSource] = useState<TradeSource | ''>('');
   const [revision, refresh] = useState(0);
 
   useEffect(() => {
@@ -80,7 +90,8 @@ export function PaperView({ tickers }: { tickers: string[] }) {
       if (running || document.hidden) return;
       running = true;
       try {
-        const next = await request<Snapshot>(`state?limit=${PAGE}&offset=${page * PAGE}`, 'GET', undefined, controller.signal);
+        const next = await request<Snapshot>(`state?limit=${PAGE}&offset=${page * PAGE}${source ? `&source=${source}` : ''}`,
+          'GET', undefined, controller.signal);
         if (!controller.signal.aborted) { setSnapshot(next); setLoadError(''); }
       } catch (e) {
         if (!controller.signal.aborted) setLoadError(String(e));
@@ -90,7 +101,7 @@ export function PaperView({ tickers }: { tickers: string[] }) {
     const timer = window.setInterval(load, 2000);
     document.addEventListener('visibilitychange', load);
     return () => { controller.abort(); window.clearInterval(timer); document.removeEventListener('visibilitychange', load); };
-  }, [page, revision]);
+  }, [page, revision, source]);
 
   useEffect(() => {
     if (!snapshot || dirty) return;
@@ -155,7 +166,13 @@ export function PaperView({ tickers }: { tickers: string[] }) {
             {num('cooldown_s', '同信号冷却（秒）', 0, 1, 86400)}
             <label>0DTE 强平（ET）<input type="time" min="09:30" required value={draft.force_close_et}
               onChange={e => change('force_close_et', e.target.value)} /></label>
-            <label>信号名称（逗号分隔）<input placeholder="留空接收全部方向信号" value={signals}
+            <fieldset className="paper-sources"><legend>信号来源</legend>
+              {(['module5', 'flow_marker'] as SignalSource[]).map(src => <label key={src}>
+                <input type="checkbox" checked={(draft.sources ?? []).includes(src)} onChange={e => change('sources',
+                  e.target.checked ? [...(draft.sources ?? []), src] : (draft.sources ?? []).filter(x => x !== src))} />
+                {SOURCE_LABEL[src]}</label>)}
+            </fieldset>
+            <label>信号名称（逗号分隔，FLOW_* 为前缀匹配）<input placeholder="留空接收全部方向信号" value={signals}
               onChange={e => { setDirty(true); setSignals(e.target.value); }} /></label>
           </fieldset>
           <footer><button type="submit" disabled={busy || !dirty}>保存配置</button>
@@ -164,12 +181,26 @@ export function PaperView({ tickers }: { tickers: string[] }) {
           </footer>
         </form>
       </section>
-      <section><h2>绩效汇总</h2><dl className="paper-metrics">
+      <section><h2>绩效汇总 <select aria-label="按信号来源筛选" value={source}
+        onChange={e => { setPage(0); setSource(e.target.value as TradeSource | ''); }}>
+        <option value="">全部来源</option>
+        {(Object.keys(SOURCE_LABEL) as TradeSource[]).map(src => <option key={src} value={src}>{SOURCE_LABEL[src]}</option>)}
+      </select></h2><dl className="paper-metrics">
         {[['成交笔数', snapshot.stats.trades], ['胜率', decimal(snapshot.stats.win_rate_pct, '%')],
           ['平均计划 R:R', decimal(snapshot.stats.avg_planned_rr, ':1')], ['平均实际 R', decimal(snapshot.stats.avg_realized_r, 'R')],
           ['Profit Factor', snapshot.stats.profit_factor == null && snapshot.stats.gross_profit > 0 ? '∞' : decimal(snapshot.stats.profit_factor)],
           ['累计盈亏', usd.format(snapshot.stats.cumulative_pnl_usd)], ['累计收益率', decimal(snapshot.stats.cumulative_roi_pct, '%')]]
-          .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl></section>
+          .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+        {snapshot.stats_by_source && <div className="paper-table"><table aria-label="按来源对比">
+          <thead><tr>{['来源', '笔数', '胜率', '平均实际 R', 'Profit Factor', '累计盈亏'].map(h => <th key={h} scope="col">{h}</th>)}</tr></thead>
+          <tbody>{(Object.keys(SOURCE_LABEL) as TradeSource[]).map(src => {
+            const st = snapshot.stats_by_source![src];
+            return st && <tr key={src}><td>{SOURCE_LABEL[src]}</td><td>{st.trades}</td><td>{decimal(st.win_rate_pct, '%')}</td>
+              <td>{decimal(st.avg_realized_r, 'R')}</td>
+              <td>{st.profit_factor == null && st.gross_profit > 0 ? '∞' : decimal(st.profit_factor)}</td>
+              <td className={st.cumulative_pnl_usd >= 0 ? 'paper-positive' : 'paper-negative'}>{usd.format(st.cumulative_pnl_usd)}</td></tr>;
+          })}</tbody></table></div>}
+      </section>
       <section><h2>当前持仓</h2><TradeTable trades={snapshot.positions} busy={busy}
         onClose={id => void act('close', 'POST', { trade_id: id }, '模拟持仓已平仓')} /></section>
       <section><h2>历史成交</h2><TradeTable trades={snapshot.history} />

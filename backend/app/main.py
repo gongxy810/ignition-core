@@ -380,7 +380,7 @@ def create_app(settings: Settings | None = None, *, start_sources: bool = True,
         app.state.paper = paper
         chain.snapshot_listener = paper.on_snapshot
         if start_sources:
-            tasks.append(asyncio.create_task(paper.run(analytics, replay), name="paper-trader"))
+            tasks.append(asyncio.create_task(paper.run(analytics, replay, flow), name="paper-trader"))
         # SQLite reads and feed processing compete for the GIL on Windows.
         previous_interval = sys.getswitchinterval()
         sys.setswitchinterval(min(previous_interval, 0.001))

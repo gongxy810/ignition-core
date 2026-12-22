@@ -12,15 +12,18 @@ def outcome(entry, exit_price, qty, sl_pct, tp_pct):
             "planned_rr": tp_pct / sl_pct, "realized_r": pnl / (cost * sl_pct / 100)}
 
 
-def summary(conn):
+SOURCES = ("module5", "flow_marker", "manual")
+
+
+def summary(conn, source=None):
     row = conn.execute("""
         SELECT count(*) AS trades, sum(pnl_usd > 0) AS wins,
                sum(CASE WHEN pnl_usd > 0 THEN pnl_usd ELSE 0 END) AS gross_profit,
                sum(CASE WHEN pnl_usd < 0 THEN -pnl_usd ELSE 0 END) AS gross_loss,
                avg(planned_rr) AS avg_planned_rr, avg(realized_r) AS avg_realized_r,
                sum(pnl_usd) AS cumulative_pnl_usd, sum(cost) AS total_cost
-        FROM trades WHERE closed_at IS NOT NULL
-    """).fetchone()
+        FROM trades WHERE closed_at IS NOT NULL AND (? IS NULL OR source = ?)
+    """, (source, source)).fetchone()
     out = dict(row)
     for key in ("wins", "gross_profit", "gross_loss", "cumulative_pnl_usd", "total_cost"):
         out[key] = out[key] or 0

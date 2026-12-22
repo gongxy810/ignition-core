@@ -44,3 +44,8 @@ class Store:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
             conn.execute("INSERT OR IGNORE INTO settings VALUES(1, ?, 0, 0)", (config,))
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(trades)")}
+            if "source" not in cols:  # 信号来源：module5（模块 5 检测器）| flow_marker（主图流向事件 FLOW_*）| manual
+                conn.execute("ALTER TABLE trades ADD COLUMN source TEXT NOT NULL DEFAULT 'module5'")
+                conn.execute("UPDATE trades SET source='manual' WHERE signal='manual_test'")
+            conn.execute("CREATE INDEX IF NOT EXISTS trades_source ON trades(source, closed_at)")

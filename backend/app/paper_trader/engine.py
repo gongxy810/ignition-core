@@ -12,7 +12,7 @@ from app.engine.clock import _session_close, is_trading_day
 from app.timeutil import ET
 
 from .selector import contract, quantity, select
-from .stats import money, outcome, summary
+from .stats import SOURCES, money, outcome, summary
 
 
 log = logging.getLogger(__name__)
@@ -35,7 +35,8 @@ class Strategy(BaseModel):
     fill_mode: Literal["mid"] = "mid"
     max_open_per_ticker: Literal[1] = 1
     cooldown_s: int = Field(300, ge=0, le=86400)
-    signal_names: list[str] = Field(default_factory=list, max_length=32)
+    signal_names: list[str] = Field(default_factory=list, max_length=32)  # 留空 = 全部；以 * 结尾为前缀匹配（如 FLOW_*）
+    sources: list[Literal["module5", "flow_marker"]] = Field(default_factory=lambda: ["module5", "flow_marker"])
 
     @model_validator(mode="after")
     def check_ranges(self):
@@ -44,6 +45,13 @@ class Strategy(BaseModel):
         if self.force_close_et < "09:30":
             raise ValueError("force_close_et must be at or after 09:30 ET")
         return self
+
+
+def name_allowed(name, patterns):
+    """signal_names 过滤：空 = 全部；'FLOW_*' 这类以 * 结尾的条目按前缀匹配，其余精确匹配。"""
+    if not patterns:
+        return True
+    return any(name.startswith(p[:-1]) if p.endswith("*") else name == p for p in patterns)
 
 
 class Rejected(ValueError):
@@ -109,7 +117,7 @@ class Engine:
         return (snapshot is not None and snapshot.at.astimezone(ET).date() == now.date()
                 and 0 <= (now - snapshot.at).total_seconds() <= self.max_age_s)
 
-    def _open(self, conn, cfg, snapshots, right, signal, now):
+    def _open(self, conn, cfg, snapshots, right, signal, now, source="module5"):
         end = session_end(now)
         if not end or now.time() < time(9, 30) or now >= end:
             raise Rejected("当前不在美股常规交易时段")
@@ -129,17 +137,17 @@ class Engine:
         qty = quantity(cfg.budget_per_trade, c.price)
         order = conn.execute("""
             INSERT INTO trades(ticker,symbol,expiry,right,strike,signal,qty,entry_price,entry_at,cost,
-                sl_pct,tp_pct,trail_pct,force_close_et,fill_mode,mark,marked_at,peak,planned_rr)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *
+                sl_pct,tp_pct,trail_pct,force_close_et,fill_mode,mark,marked_at,peak,planned_rr,source)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *
         """, (cfg.ticker, c.symbol, c.expiry.isoformat(), c.right, c.strike, signal, qty, c.price, now.timestamp(),
               money(c.price, qty), cfg.sl_pct, cfg.tp_pct, cfg.trail_pct, cfg.force_close_et, cfg.fill_mode,
-              c.price, snapshot.at.timestamp(), c.price, cfg.tp_pct / cfg.sl_pct)).fetchone()
+              c.price, snapshot.at.timestamp(), c.price, cfg.tp_pct / cfg.sl_pct, source)).fetchone()
         return dict(order)
 
     def test_order(self, snapshots, right):
         with self.store.connection(write=True) as conn:
             cfg, _, _ = self._settings(conn)
-            return self._open(conn, cfg, snapshots, right, "manual_test", self.now().astimezone(ET))
+            return self._open(conn, cfg, snapshots, right, "manual_test", self.now().astimezone(ET), "manual")
 
     def _quote(self, row, snapshot, now):
         if not self._fresh(snapshot, now):
@@ -216,33 +224,38 @@ class Engine:
                 return
             for event in signals.get(cfg.ticker, ()):
                 ts, name = event.get("ts"), event.get("signal")
+                source = event.get("source") or "module5"
                 direction = (event.get("payload") or {}).get("direction")
+                if source not in cfg.sources:
+                    continue
                 if not isinstance(ts, int) or not name or direction not in ("up", "down"):
                     self._note(cfg.ticker, name, ts, f"跳过：无方向（direction={direction!r}）")
                     continue
-                if cfg.signal_names and name not in cfg.signal_names:
+                if not name_allowed(name, cfg.signal_names):
                     continue
-                if ts < enabled_at:
+                # 开启时刻与新鲜度都按「确认时刻」算：流向事件标在分钟起点，分钟走完才能确认
+                confirmed = event.get("confirmed_ts") or ts
+                if confirmed < enabled_at:
                     continue
-                age = now.timestamp() - ts
+                age = now.timestamp() - confirmed
                 if not 0 <= age <= 90:
                     self._note(cfg.ticker, name, ts, f"跳过：信号已过时 {age:.0f} s（> 90 s）")
                     continue
                 right = "CALL" if direction == "up" else "PUT"
                 if cfg.right != "AUTO" and cfg.right != right:
-                    self._note(cfg.ticker, name, ts, f"跳过：方向 {right} 与设置 {cfg.right} 不符")
+                    self._note(cfg.ticker, name, ts, f"跳过：方向 {right} 与设置 {cfg.right} 不符（{source}）")
                     continue
                 receipt = conn.execute("INSERT OR IGNORE INTO signal_receipts VALUES(?,?,?)", (cfg.ticker, name, ts))
                 if not receipt.rowcount:
                     continue
                 try:
-                    order = self._open(conn, cfg, snapshots, right, name, now)
-                    self._note(cfg.ticker, name, ts, f"开仓 {order['symbol']} ×{order['qty']} @ {order['entry_price']}")
+                    order = self._open(conn, cfg, snapshots, right, name, now, source)
+                    self._note(cfg.ticker, name, ts, f"开仓 {order['symbol']} ×{order['qty']} @ {order['entry_price']}（{source}）")
                 except Rejected as exc:
-                    self._note(cfg.ticker, name, ts, f"拒绝开仓：{exc}")
+                    self._note(cfg.ticker, name, ts, f"拒绝开仓（{source}）：{exc}")
                     continue
 
-    def state(self, limit=100, offset=0):
+    def state(self, limit=100, offset=0, source=None):
         now = self.now().timestamp()
         with self.store.connection() as conn:
             conn.execute("BEGIN")
@@ -254,6 +267,8 @@ class Engine:
                 p["mark_stale"] = now - p["marked_at"] > self.max_age_s
                 positions.append(p)
             history = [dict(r) for r in conn.execute(
-                "SELECT * FROM trades WHERE closed_at IS NOT NULL ORDER BY closed_at DESC,id DESC LIMIT ? OFFSET ?", (limit, offset))]
+                "SELECT * FROM trades WHERE closed_at IS NOT NULL AND (? IS NULL OR source = ?) "
+                "ORDER BY closed_at DESC,id DESC LIMIT ? OFFSET ?", (source, source, limit, offset))]
             return {"config": cfg.model_dump(), "enabled": enabled, "positions": positions,
-                    "history": history, "stats": summary(conn)}
+                    "history": history, "stats": summary(conn, source),
+                    "stats_by_source": {s: summary(conn, s) for s in SOURCES}}

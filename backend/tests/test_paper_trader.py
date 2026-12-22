@@ -157,3 +157,92 @@ def test_heartbeat_reports_signal_frames_when_names_empty(setup, caplog):
     msgs = [r.getMessage() for r in caplog.records]
     assert "当日信号帧 1 条" in msgs[0] and "5.2_hiro_divergence" in msgs[0] and "在推进" in msgs[0]
     assert "停滞" in msgs[1]
+
+
+def test_signal_name_prefix_match():
+    from app.paper_trader.engine import name_allowed
+    assert name_allowed("FLOW_TURN_UP", [])
+    assert name_allowed("FLOW_TURN_UP", ["FLOW_*"])
+    assert not name_allowed("GAMMA_SQUEEZE", ["FLOW_*"])
+    assert name_allowed("GAMMA_SQUEEZE", ["FLOW_*", "GAMMA_SQUEEZE"])
+    assert not name_allowed("FLOW_TURN_UP", ["FLOW_TURN"])
+
+
+def _flow_event(now, name="FLOW_TURN_UP", direction="up", lag=70):
+    """流向事件：ts = 分钟起点，confirmed_ts = 分钟末；lag 秒前确认。"""
+    end = int(now[0].timestamp()) - lag
+    return {"ts": end - 60, "confirmed_ts": end, "signal": name, "source": "flow_marker",
+            "payload": {"direction": direction}}
+
+
+def test_flow_marker_opens_tagged_trade_and_stats_split(setup):
+    engine, now = setup
+    engine.configure(enabled=True)
+    now[0] += timedelta(minutes=5)
+    ev = _flow_event(now, lag=10)
+    trade_snap = snap(now, row(99, bid=1.8, ask=2.2))
+    engine.tick(trade_snap, {"SPY": [{**ev, "ts": int(now[0].timestamp()) - 130, "confirmed_ts": int(now[0].timestamp()) - 10}]})
+    st = engine.state()
+    assert st["positions"][0]["source"] == "flow_marker" and st["positions"][0]["signal"] == "FLOW_TURN_UP"
+    now[0] += timedelta(seconds=5)
+    engine.tick(snap(now, row(99, bid=2.9, ask=3.1)), {})  # 止盈
+    st = engine.state(source="flow_marker")
+    assert len(st["history"]) == 1 and st["stats"]["trades"] == 1
+    assert st["stats_by_source"]["flow_marker"]["trades"] == 1 and st["stats_by_source"]["module5"]["trades"] == 0
+    assert engine.state(source="module5")["history"] == []
+
+
+def test_sources_switch_and_prefix_filter_gate_flow_markers(setup):
+    engine, now = setup
+    engine.configure(Strategy(budget_per_trade=405, sources=["module5"]), True)
+    now[0] += timedelta(minutes=5)
+    engine.tick(snap(now, row(99, bid=1.8, ask=2.2)), {"SPY": [_flow_event(now, lag=10)]})
+    assert engine.state()["positions"] == []  # flow_marker 来源关闭
+    engine.configure(Strategy(budget_per_trade=405, signal_names=["FLOW_*"]), None)
+    now[0] += timedelta(minutes=1)  # 改配置会重置 enabled_at，之前的信号不再处理
+    m5 = {"ts": int(now[0].timestamp()) - 5, "signal": "GAMMA_SQUEEZE", "payload": {"direction": "up"}}
+    engine.tick(snap(now, row(99, bid=1.8, ask=2.2)), {"SPY": [m5]})
+    assert engine.state()["positions"] == []  # 只要 FLOW_*：模块 5 信号不开仓
+    engine.tick(snap(now, row(99, bid=1.8, ask=2.2)), {"SPY": [_flow_event(now, name="FLOW_EXTREME_UP", lag=10)]})
+    assert engine.state()["positions"][0]["source"] == "flow_marker"
+
+
+def test_old_database_gets_source_column(tmp_path):
+    import sqlite3
+    p = tmp_path / "old.db"
+    with sqlite3.connect(p) as c:
+        c.executescript("""CREATE TABLE settings (id INTEGER PRIMARY KEY, config TEXT NOT NULL, enabled INTEGER NOT NULL,
+            enabled_at REAL NOT NULL);
+            CREATE TABLE trades (id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, symbol TEXT NOT NULL, expiry TEXT NOT NULL,
+            right TEXT NOT NULL, strike REAL NOT NULL, signal TEXT NOT NULL, qty INTEGER NOT NULL, entry_price REAL NOT NULL,
+            entry_at REAL NOT NULL, cost REAL NOT NULL, sl_pct REAL NOT NULL, tp_pct REAL NOT NULL, trail_pct REAL,
+            force_close_et TEXT NOT NULL, fill_mode TEXT NOT NULL, mark REAL NOT NULL, marked_at REAL NOT NULL,
+            peak REAL NOT NULL, planned_rr REAL NOT NULL, closed_at REAL, exit_quote_at REAL, exit_price REAL,
+            exit_reason TEXT, pnl_usd REAL, roi_pct REAL, realized_r REAL);
+            INSERT INTO trades(ticker,symbol,expiry,right,strike,signal,qty,entry_price,entry_at,cost,sl_pct,tp_pct,
+            force_close_et,fill_mode,mark,marked_at,peak,planned_rr,closed_at) VALUES
+            ('SPY','x','2026-12-21','CALL',600,'manual_test',1,1,0,100,25,50,'15:55','mid',1,0,1,2,1),
+            ('SPY','y','2026-12-21','CALL',600,'GAMMA',1,1,0,100,25,50,'15:55','mid',1,0,1,2,1);""")
+    Store(p).initialize(Strategy().model_dump_json())
+    with sqlite3.connect(p) as c:
+        assert c.execute("SELECT signal, source FROM trades ORDER BY id").fetchall() == [
+            ("manual_test", "manual"), ("GAMMA", "module5")]
+
+
+def test_flow_markers_match_chart_events():
+    from types import SimpleNamespace
+    from app.paper_trader.service import PaperService
+    from app.engine.flow_events import flow_events
+    from app.timeutil import wall_to_utc
+    import math
+    base = 20_000 * 86400 + 9 * 3600 + 31 * 60
+    series = [{"time": base + 60 * i, "hiro_usd": 1e6 * math.sin(i / 9) * (1 + i / 40)} for i in range(200)]
+    flow = SimpleNamespace(snapshot=lambda t: {"status": "ok", "series": series})
+    p = PaperService.__new__(PaperService)
+    p._markers = {}
+    marks = p.flow_markers(flow, "SPY")
+    ref = flow_events(series)
+    assert marks and len(marks) == len(ref)
+    assert all(m["source"] == "flow_marker" and m["ts"] == wall_to_utc(e["time"]) - 60
+               and m["confirmed_ts"] == m["ts"] + 60 for m, e in zip(marks, ref))
+    assert p.flow_markers(flow, "SPY") is marks  # 同一分钟不重算
