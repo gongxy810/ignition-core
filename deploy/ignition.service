@@ -1,0 +1,27 @@
+# IGNITION backend — install:
+#   sudo cp /opt/ignition-core/deploy/ignition.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ignition
+# Logs: journalctl -u ignition -f   (the app also writes /opt/ignition-core/logs/backend.log)
+[Unit]
+Description=IGNITION core backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ignition
+Group=ignition
+WorkingDirectory=/opt/ignition-core/backend
+ExecStart=/opt/ignition-core/deploy/start.sh
+Restart=on-failure
+RestartSec=10
+# Graceful stop drains the SQLite write queue and runs a TRUNCATE checkpoint (~60 s observed).
+KillSignal=SIGINT
+TimeoutStopSec=120
+Environment=PYTHONUNBUFFERED=1
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
