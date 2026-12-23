@@ -4,6 +4,9 @@
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+state*.json
 
 # ---------------------------------------------------------------
 # Local market data, databases, logs  (private / very large)
